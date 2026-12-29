@@ -1,0 +1,6 @@
+{
+  "name": "openrouter",
+  "command": ["${OMEGA}", "provider", "openrouter"],
+  "timeout_ms": 3600000,
+  "env": ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"]
+}

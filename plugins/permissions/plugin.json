@@ -1,0 +1,7 @@
+{
+  "name": "permissions",
+  "command": ["python3", "${PLUGIN_DIR}/main.py"],
+  "priority": 1000,
+  "fail_closed": true,
+  "timeout_ms": 10000
+}

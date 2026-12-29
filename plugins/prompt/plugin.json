@@ -1,0 +1,7 @@
+{
+  "name": "prompt",
+  "command": ["python3", "${PLUGIN_DIR}/main.py"],
+  "priority": -100,
+  "fail_closed": true,
+  "env": ["OMEGA_SYSTEM_FILE"]
+}

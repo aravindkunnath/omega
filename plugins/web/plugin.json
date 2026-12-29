@@ -1,0 +1,7 @@
+{
+  "name": "web",
+  "command": ["python3", "${PLUGIN_DIR}/main.py"],
+  "priority": 50,
+  "timeout_ms": 60000,
+  "env": ["BRAVE_API_KEY", "SEARXNG_URL", "WEB_ALLOW_PRIVATE"]
+}

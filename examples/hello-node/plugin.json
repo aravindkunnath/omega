@@ -1,0 +1,1 @@
+{ "name": "hello", "command": ["node", "${PLUGIN_DIR}/main.js"] }

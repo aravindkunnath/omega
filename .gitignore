@@ -1,0 +1,8 @@
+# built binary
+/omega
+/omega.exe
+
+# yours only, or generated
+.omega/settings.local.json
+__pycache__/
+.DS_Store

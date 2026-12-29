@@ -1,0 +1,63 @@
+# Plugin protocol
+
+A plugin is a folder with a `plugin.json` and a program. omega starts the program and exchanges JSON-RPC 2.0 messages, one per line, on stdin and stdout. Write logs to stderr: they go to `~/.omega/logs/<name>.log`. Exit when stdin closes.
+
+## plugin.json
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique name. Defaults to the folder name |
+| `command` | Program and arguments. `${PLUGIN_DIR}` is the plugin's folder, `${OMEGA}` the omega binary |
+| `protocol` | `native` (default) or `mcp` |
+| `priority` | Hook order, lowest first. Permissions is 1000, so it checks the final input |
+| `fail_closed` | If the plugin fails, block. Use it for guards |
+| `timeout_ms` | Per request. Default 120000 |
+| `env` | Names of environment variables to pass in |
+| `disabled` | Skip this plugin |
+
+A plugin can live in `~/.omega/plugins/` or a project's `.omega/plugins/` (see README.md). omega sets `PYTHONPATH` to the Python helper's folder.
+
+## Requests to answer
+
+**`initialize`**: return what you offer. Every field is optional.
+
+    {"tools": [...], "hooks": [...], "events": [...], "commands": [{"name", "description"}], "prompt": "added to the system prompt", "providers": [{"name", "description"}]}
+
+Prompts are joined in `priority` order, so the base prompt has priority -100.
+
+**`tools/call`** `{"name", "arguments"}`: return `{"content": "text", "isError": false}`.
+
+**`hook`** `{"name", "payload"}`: return `{"action", "reason", "payload", "message"}`. The action is `continue`, `ask` or `block`. Include `payload` only to replace it. A `message`, if set, is shown to the user as a status line; the model does not see it.
+
+**`command`** `{"name", "args"}`: run a slash command registered by this plugin. Return `{"output": "text", "quit": false}`. Set `quit` to `true` to exit omega. Two optional fields:
+
+- `"prompt"`: replaces this plugin's part of the system prompt.
+- `"options": [{"value", "label", "detail", "active"}]`: the full screen interface shows a picker. Picking one runs the command again with `value` as `args`.
+
+## Model providers
+
+A plugin that listed `providers` also answers these. Each has `provider`, and `headers` (the user's extra HTTP headers, if any).
+
+| Request | Params | Result |
+|---|---|---|
+| `check` | `model`, may be empty | `{"model": "the one to use"}`, or an error saying what is missing |
+| `models` | | `{"models": [{"id", "name", "efforts", "context"}]}`; `context` is the window in tokens |
+| `complete` | `model`, `system`, `messages`, `tools`, `effort`, `stream`, `thinking` | `{"content": [blocks], "stop", "input_tokens", "output_tokens"}` |
+
+Blocks are `{"type": "text", "text"}` or `{"type": "tool_use", "id", "name", "input"}`. `messages` also hold `{"type": "tool_result", "tool_use_id", "content", "is_error"}`. Other block types are kept and sent back as received, so skip the ones you do not know.
+
+If `stream` is true, send the reply in pieces as it arrives, as notifications: `{"method": "delta", "params": {"requestId": <id of the complete request>, "kind": "text", "text": "..."}}`. Use kind `thinking` for reasoning, only when `thinking` is true. Still return the whole reply. Give a provider plugin a long `timeout_ms`.
+
+| Hook | Payload | Use it for |
+|---|---|---|
+| `before_model` | `system`, `messages` | Compaction, memory, injected context. Affects this call only |
+| `before_tool` | `tool`, `input` | Permissions, rewriting input |
+| `after_tool` | `tool`, `input`, `result` | Redaction, trimming |
+
+`ask` works only in `before_tool`.
+
+## Notifications, no reply
+
+**`event`** `{"name", "data"}`: `model_end`, `tool_end`, `run_end`. Data has `trace_id`, `span_id`, `parent_id`, `start_ns`, `end_ns` and details.
+
+**`notifications/cancelled`** `{"requestId"}`: the user stopped that request.

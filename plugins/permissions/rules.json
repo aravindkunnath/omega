@@ -1,0 +1,18 @@
+{
+  "deny": [
+    {"tool": "read_file|write_file|edit_file", "field": "path", "input": "(^|[/\\\\])(\\.ssh|\\.aws|\\.gnupg|\\.env(?!\\.example)|id_rsa|id_ed25519)", "reason": "touches credentials"},
+    {"tool": "run_command", "input": "(^|[/\\s\"'=])(\\.ssh|\\.aws|\\.gnupg|\\.env(?!\\.example)\\b|id_rsa|id_ed25519)", "reason": "touches credentials"},
+    {"tool": "write_file|edit_file", "field": "path", "input": "(^|[/\\\\])permissions[/\\\\]|(^|[/\\\\])rules\\.json$", "reason": "changes the permission rules"},
+    {"tool": "write_file|edit_file", "field": "path", "input": "(^|[/\\\\])\\.omega[/\\\\](trusted|projects)\\.json$", "reason": "changes which plugins run"},
+    {"tool": "run_command", "input": "\\.omega[/\\\\](trusted|projects)\\.json", "reason": "changes which plugins run"},
+    {"tool": "run_command", "input": "\\bsudo\\b|\\bmkfs|\\bdd\\s.*of=/dev/", "reason": "system-level command"}
+  ],
+  "ask": [
+    {"tool": "run_command", "reason": "runs a command"},
+    {"tool": "write_file|edit_file", "reason": "changes a file"},
+    {"tool": "web_fetch", "reason": "contacts a website"}
+  ],
+  "allow": [
+    {"tool": "read_file|load_skill|web_search"}
+  ]
+}
