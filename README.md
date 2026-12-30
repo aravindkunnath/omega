@@ -155,7 +155,7 @@ Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG 
 | `plugins/anthropic`, `openai`, `openrouter`, `manual` | Model providers |
 | `plugins/system` | Commands and files |
 | `plugins/web` | Search and page reading |
-| `plugins/skills` | Loads skills, such as the guides in `library/`: research, UI design |
+| `plugins/skills` | Loads skills, such as the guides in `library/`: research, UI design, the sandbox |
 | `plugins/instructions` | Adds the folder's `AGENTS.md` to the system prompt |
 | `plugins/compact` | Summarizes older turns when the context fills up |
 | `plugins/subagent` | The `task` tool: hand work to a fresh conversation |
@@ -227,7 +227,7 @@ The model sees each name and description, and loads the rest when a task fits. S
       skills/                     loaded without asking
       settings.json, settings.local.json
 
-omega creates nothing in your project. The standard plugins are built into the binary; on start it writes any that are missing to `~/.omega/plugins`. After an update it replaces only the files you have not changed, and warns about the others. To get a fresh copy of one, delete it. Turn one off with `"disabled": true`, as a deleted one comes back.
+omega creates nothing in your project, apart from the empty folders the sandbox needs on Linux (see Sandbox). The standard plugins are built into the binary; on start it writes any that are missing to `~/.omega/plugins`. After an update it replaces only the files you have not changed, and warns about the others. To get a fresh copy of one, delete it. Turn one off with `"disabled": true`, as a deleted one comes back.
 
 ## Turning plugins on
 
@@ -264,7 +264,9 @@ Traces always go to `~/.omega/traces.jsonl`. Set `OTEL_EXPORTER_OTLP_ENDPOINT` (
 
 ## Sandbox
 
-On macOS every plugin, and every command it starts, runs in the system sandbox (`sandbox-exec`). What is not listed is refused, and there is no way to retry outside it.
+Every plugin, and every command it starts, runs in a sandbox: `sandbox-exec` on macOS, [bubblewrap](https://github.com/containers/bubblewrap) on Linux and WSL2. What is not listed is refused, and there is no way to retry outside it.
+
+On Linux and WSL, install the `bubblewrap` package. It needs unprivileged user namespaces: WSL1 has none, and Ubuntu 24.04 and later limit them with AppArmor, so there `bwrap` needs a profile that allows them.
 
 | Plugin | Project folder | Network |
 |---|---|---|
@@ -272,13 +274,22 @@ On macOS every plugin, and every command it starts, runs in the system sandbox (
 | `web`, `telemetry`, model providers, MCP servers by URL | none | yes |
 | anything else, including a new one | read only | no |
 
-All of them can also read the system, your toolchains (including what is on your `PATH`), the plugin folders, `~/.gitconfig` and `~/go/pkg/mod`. The rest of your home folder, the keychain, `sudo`, other apps and processes outside the sandbox are out of reach. Each gets a temporary folder of its own, where caches go, so they start empty in each run.
+All of them can also read the system, your toolchains (including what is on your `PATH`), the plugin folders, `~/.gitconfig`, `~/.rustup` and `~/go/pkg/mod`. With `~/.local/bin` on your `PATH`, they read `~/.local/bin` and `~/.local/lib`, not the app data beside them, so a tool that keeps its files elsewhere in there may need `read` in the plugin's manifest. The rest of your home folder, the keychain, `sudo`, other apps and processes outside the sandbox are out of reach. Each gets a temporary folder of its own, where caches go, so they start empty in each run.
 
 Inside the project, `.git/config`, `.git/hooks`, `.omega/` and `.claude/` cannot be changed: they could run something later, outside the sandbox. So commands that write git config, such as `git remote add`, fail.
 
-With no network, `npm install`, `go mod download`, `git push` and tests that open a local port fail. Run those yourself.
+With no network, `npm install`, `go mod download` and `git push` fail. So do tests that open a local port on macOS; on Linux they get a loopback of their own. Run those yourself.
 
-**`omega --unsafe`** runs without the sandbox, with your full user rights. It is only a flag: no settings file can turn the sandbox off. omega needs it on Linux and Windows, where it has no sandbox, and when started in your home folder or above. It never runs as root, with or without the flag.
+Linux and WSL differ in a few ways:
+
+- A path that is not listed looks missing rather than refused. `/tmp` is empty and read-only apart from the plugin's own folder, and `/run` and `/var` are not there, so neither are your SSH agent, D-Bus or Docker.
+- bubblewrap can only protect what exists. In a project without `.git`, `.omega/` or `.claude/`, omega leaves an empty folder for each when a plugin that writes the project starts, so run `git init` yourself. `.git/hooks`, `.omega/` and `.claude/` in subfolders are protected only if they are there at that start.
+- omega refuses to protect a link: if `.claude`, `.omega`, `.git/config` or `.git/hooks` is one, the `system` plugin does not start.
+- On WSL, keep the project in the Linux filesystem: a writable project on a Windows drive (`/mnt/c`) is refused, as names there ignore case. Windows programs do not run in the sandbox.
+
+**`omega --unsafe`** runs without the sandbox, with your full user rights. It is only a flag: no settings file can turn the sandbox off. omega needs it on Windows outside WSL, where it has no sandbox, and when started in your home folder or above. It never runs as root, with or without the flag.
+
+When the sandbox gets in the way, the `sandbox` skill has the model work out why and suggest the narrowest fix; it needs `/plugins on skills`.
 
 A plugin asks for more in its manifest (see PROTOCOL.md), and you are shown what before you add or trust it.
 

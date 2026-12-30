@@ -142,11 +142,17 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 	if err != nil {
 		return nil, err
 	}
+	if box != nil { // only where a path leads is there in a Linux sandbox
+		dir, stateDir, self = realPath(dir), realPath(stateDir), realPath(self)
+		if m.sdk != "" {
+			m.sdk = realPath(m.sdk)
+		}
+	}
 	args := make([]string, len(m.Command))
 	for i, a := range m.Command {
 		args[i] = strings.NewReplacer("${PLUGIN_DIR}", dir, "${OMEGA}", self).Replace(a)
 	}
-	temp := ""
+	temp, systemFile := "", ""
 	started := false
 	if box != nil {
 		if temp, err = os.MkdirTemp("", "omega-box-"); err != nil {
@@ -160,7 +166,8 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 		}()
 		var reads []string
 		if v := os.Getenv("OMEGA_SYSTEM_FILE"); v != "" && slices.Contains(m.Env, "OMEGA_SYSTEM_FILE") {
-			reads = append(reads, v)
+			systemFile = realPath(v)
+			reads = append(reads, systemFile)
 		}
 		args[0] = box.program(args[0])
 		if args, err = box.Command(args, m.Sandbox, dir, m.sdk, stateDir, temp, reads); err != nil {
@@ -172,8 +179,11 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 		}
 	}
 	cmd := exec.Command(args[0], args[1:]...)
-	if box != nil && m.Sandbox.project() == "none" {
-		cmd.Dir = temp // it cannot read the folder omega is in
+	if box != nil {
+		cmd.Dir = box.project
+		if m.Sandbox.project() == "none" {
+			cmd.Dir = temp // it cannot read the folder omega is in
+		}
 	}
 	// No bytecode: it would change a trusted plugin's folder.
 	cmd.Env = []string{"PLUGIN_DIR=" + dir, "OMEGA_STATE=" + stateDir,
@@ -186,7 +196,10 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 	cmd.Env = append(cmd.Env, bridgeEnv...)
 	if temp != "" { // the last value of a name wins
 		cmd.Env = append(cmd.Env, sandboxEnv(temp)...)
-		cmd.Env = append(cmd.Env, "PATH="+box.path())
+		cmd.Env = append(cmd.Env, "PATH="+box.path(), "HOME="+box.home)
+		if systemFile != "" {
+			cmd.Env = append(cmd.Env, "OMEGA_SYSTEM_FILE="+systemFile)
+		}
 	}
 	detach(cmd)
 

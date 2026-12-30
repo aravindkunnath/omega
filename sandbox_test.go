@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -15,8 +16,14 @@ import (
 // home folder.
 func sandboxed(t *testing.T, names ...string) (h *Host, home, project, state string) {
 	t.Helper()
-	if runtime.GOOS != "darwin" {
-		t.Skip("the sandbox needs macOS")
+	switch runtime.GOOS {
+	case "darwin":
+	case "linux":
+		if _, err := findBwrap(""); err != nil {
+			t.Skip(err)
+		}
+	default:
+		t.Skip("no sandbox here")
 	}
 	home = realPath(t.TempDir())
 	project, state = filepath.Join(home, "project"), filepath.Join(home, ".omega")
@@ -136,6 +143,29 @@ func TestSandboxDefaults(t *testing.T) {
 	}
 }
 
+// ~/.local/bin on PATH does not open the app data beside it.
+func TestSandboxLocalBin(t *testing.T) {
+	home := realPath(t.TempDir())
+	t.Setenv("PATH", filepath.Join(home, ".local", "bin"))
+	s := &Sandbox{home: home, project: filepath.Join(home, "p"), plugins: filepath.Join(home, "plugins"), omega: "/bin/omega"}
+	if runtime.GOOS == "linux" {
+		s.bwrap = "bwrap"
+	}
+	args, err := s.Command([]string{"true"}, Grants{}, s.plugins, "", filepath.Join(home, ".omega"), filepath.Join(home, "t"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(args, " ") + " "
+	for _, open := range []string{filepath.Join(home, ".local"), filepath.Join(home, ".local", "share")} {
+		if strings.Contains(all, open+" ") || strings.Contains(all, `"`+open+`"`) {
+			t.Errorf("%s can be read", open)
+		}
+	}
+	if !strings.Contains(all, filepath.Join(home, ".local", "lib")) {
+		t.Error("~/.local/lib cannot be read")
+	}
+}
+
 // The other standard plugins start and work confined.
 func TestSandboxStandardPlugins(t *testing.T) {
 	h, _, _, _ := sandboxed(t, "web", "skills", "instructions", "compact", "subagent", "telemetry",
@@ -144,4 +174,45 @@ func TestSandboxStandardPlugins(t *testing.T) {
 		t.Error("no prompt")
 	}
 	h.Emit("model_end", map[string]any{"trace_id": "t", "span_id": "s", "parent_id": "", "start_ns": 1, "end_ns": 2})
+}
+
+// bubblewrap protects by mounting, so what a rename or a missing folder could
+// get around is tried too.
+func TestBwrapProtectsWhatRunsLater(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bubblewrap is for Linux")
+	}
+	h, _, project, _ := sandboxed(t, "system")
+	for _, command := range []string{
+		"mv .git moved; mkdir -p .git/hooks && echo x > .git/hooks/pre-commit",
+		"rm -rf .omega; mkdir -p .omega && echo x > .omega/settings.json",
+		"mv .claude moved",
+		"echo x > /tmp/elsewhere",
+		"ls /run/user",
+		"echo x > /dev/tcp/127.0.0.1/1",
+	} {
+		if r := tool(h, "run_command", map[string]any{"command": command}); !r.IsError {
+			t.Errorf("not stopped: %s: %s", command, r.Content)
+		}
+	}
+	commit := "git init -q \"$TMPDIR/r\" && git -C \"$TMPDIR/r\" -c user.name=a -c user.email=a@b commit -q --allow-empty -m x"
+	if r := tool(h, "run_command", map[string]any{"command": commit}); r.IsError {
+		t.Error(r.Content)
+	}
+	for _, path := range []string{".git/hooks/pre-commit", ".omega/settings.json"} {
+		if _, err := os.Stat(filepath.Join(project, path)); err == nil {
+			t.Errorf("%s was made", path)
+		}
+	}
+}
+
+func TestBwrapRefusesLinkedSettings(t *testing.T) {
+	project := realPath(t.TempDir())
+	if err := os.Symlink("elsewhere", filepath.Join(project, ".claude")); err != nil {
+		t.Skip(err)
+	}
+	s := &Sandbox{home: "/h", project: project, plugins: "/h/.omega/plugins", omega: "/bin/omega", bwrap: "bwrap"}
+	if _, err := s.Command([]string{"true"}, Grants{Project: "write"}, "/h/x", "", "/h/.omega", "/tmp/t", nil); err == nil {
+		t.Error("allowed a link that could be replaced")
+	}
 }
