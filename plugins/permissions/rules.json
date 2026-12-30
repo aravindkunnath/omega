@@ -13,6 +13,6 @@
     {"tool": "web_fetch", "reason": "contacts a website"}
   ],
   "allow": [
-    {"tool": "read_file|load_skill|web_search"}
+    {"tool": "read_file|load_skill|web_search|task"}
   ]
 }

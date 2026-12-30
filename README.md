@@ -31,6 +31,8 @@ Examples use bash/zsh. In fish, write `set -x NAME value` instead of `export NAM
 
 The model providers are plugins too (`plugins/anthropic`, `openai`, `openrouter`, `manual`). Each sees only its own API key. A plugin in any language can add another.
 
+With Claude, the conversation is cached, so each step pays full price only for what is new. That covers the `anthropic` provider and `anthropic/...` models on OpenRouter.
+
 Replies are streamed. A reply that breaks off fails the turn, and none of its tool calls run.
 
 Switch model with `/model` and reasoning effort with `/effort` (or `-effort`, `OMEGA_EFFORT`, `"effort"` in settings). `default` leaves the model's own level. The full screen interface shows reasoning summaries when the model sends them; Ctrl-T hides them.
@@ -39,13 +41,13 @@ Claude accepts earlier reasoning only if the system prompt and tools are unchang
 
 The OpenAI-compatible providers (OpenRouter included) do not send reasoning back on later turns. Some reasoning models may reject or do worse on tool calls because of that.
 
-## Cost
+## Cost and budget
 
-The status line shows what the conversation has cost since omega started, or since `/new` or `/resume`; `/session` shows it too. OpenRouter reports the cost itself. For other providers omega multiplies the tokens by the prices in `~/.omega/prices.json`, in dollars per million tokens, keyed by `provider/model`.
+omega has no price list. It shows cost only when the provider reports it with each reply, which of the built-in ones only OpenRouter does. The status line and `/session` then show what the conversation has cost since omega started, or since `/new` or `/resume`; a `+` means some calls reported nothing. A provider plugin can report it too (see PROTOCOL.md).
 
-It comes with Claude's list prices as of December 2026. Add your own for other models, such as `"openai/<model>": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}`. A model without a price shows no cost, and a `+` means some calls could not be priced.
+`-budget 0.50` (or `OMEGA_BUDGET`, or `"budget": 0.5` in settings) stops a prompt once it has cost that many dollars, subagents and summaries included. Cost is known only after a call, so the call that crosses the line is paid for, and calls already running in parallel may add to it. A provider that reports no cost, such as `anthropic` or `openai`, is not limited: omega says so and carries on. Each prompt starts again from zero.
 
-It is an estimate: it leaves out calls that failed or were stopped, discounts, and surcharges such as US-only inference. Check your provider's bill for the real figure.
+It is not your bill: it leaves out calls that failed or were stopped. Check your provider for the real figure.
 
 ## Settings
 
@@ -62,6 +64,7 @@ omega reads `settings.json` files. Every key is optional.
       "model": "vendor/name",
       "effort": "high",
       "maxSteps": 80,
+      "budget": 2,
       "plain": false,
       "env": {"OPENROUTER_API_KEY": "..."},
       "headers": {"X-Client-Id": "my-id"},
@@ -71,7 +74,7 @@ omega reads `settings.json` files. Every key is optional.
 
 Later files win over earlier ones, environment variables win over files, and flags win over both.
 
-Project files can set only `provider`, `model`, `effort`, `maxSteps` and `plain`. A folder you cloned must not be able to redirect your API key or load its own code without asking (see Sharing plugins), so `env`, `headers`, `plugins` and `system` work only in your own file. If your file holds an API key, run `chmod 600 ~/.omega/settings.json`.
+Project files can set only `provider`, `model`, `effort`, `maxSteps`, `plain` and `budget` (which they can lower, not raise). A folder you cloned must not be able to redirect your API key or load its own code without asking (see Sharing plugins), so `env`, `headers`, `plugins` and `system` work only in your own file. If your file holds an API key, run `chmod 600 ~/.omega/settings.json`.
 
 Tool permissions are set separately, in `~/.omega/plugins/permissions/rules.json`.
 
@@ -99,7 +102,7 @@ In a terminal, omega opens full screen.
 | Esc | Close a picker or clear the line |
 | Ctrl-C | Stop the current turn, or quit when idle |
 
-The status line shows the provider, model, effort, total input and output tokens, how full the context window is, and the time since the last message. The window size comes from the provider's model list (Claude and OpenRouter give it); without it, you see the context in tokens instead of a percentage. Totals start from zero after `/new`, `/resume` or a restart. When a tool needs approval, pick with the arrows, or type `y` (this once) or `a` (always, for this session), then press Enter. It starts on No, and any other text declines.
+The status line shows the provider, model, effort, total input and output tokens (with how much of the input came from the cache), how full the context window is, and the time since the last message. The window size comes from the provider's model list (Claude and OpenRouter give it); without it, you see the context in tokens instead of a percentage. Totals start from zero after `/new`, `/resume` or a restart. When a tool needs approval, pick with the arrows, or type `y` (this once) or `a` (always, for this session), then press Enter. It starts on No, and any other text declines.
 
 | Command | Does |
 |---|---|
@@ -125,6 +128,7 @@ Use `-plain` for a line-by-line interface; it is also used when input or output 
 | `-effort <level>` | Reasoning effort |
 | `-plugins <folder>` | Plugin folder (also `OMEGA_PLUGINS`); default is `~/.omega/plugins` |
 | `-max-steps <n>` | Model calls allowed per prompt (default 50) |
+| `-budget <dollars>` | Stop a prompt past this cost (see Cost and budget) |
 
 Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG with JSON output enabled.
 
@@ -136,6 +140,8 @@ Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG 
 | `host.go` | Loads plugins, routes tools, hooks and events |
 | `plugin.go` | Runs one plugin process |
 | `serve.go`, `provider.go` | The built-in provider plugins and the model APIs |
+| `mcphttp.go` | The bridge to MCP servers over HTTP |
+| `plugincmd.go` | `omega plugin add`, `update` and `list` |
 | `app.go`, `commands.go` | Slash commands, switching model, turning things on and off |
 | `thinking.go` | Leaves out reasoning the API would now reject |
 | `stream.go` | Reads streamed replies |
@@ -147,7 +153,10 @@ Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG 
 | `plugins/anthropic`, `openai`, `openrouter`, `manual` | Model providers |
 | `plugins/system` | Commands and files |
 | `plugins/web` | Search and page reading |
-| `plugins/skills` | Loads the guides in `library/`: research, UI design |
+| `plugins/skills` | Loads skills, such as the guides in `library/`: research, UI design |
+| `plugins/instructions` | Adds the folder's `AGENTS.md` to the system prompt |
+| `plugins/compact` | Summarizes older turns when the context fills up |
+| `plugins/subagent` | The `task` tool: hand work to a fresh conversation |
 | `plugins/permissions` | Allow, ask or block: edit `rules.json` |
 | `plugins/telemetry` | OpenTelemetry traces |
 | `sdk/` | Python helper for writing plugins |
@@ -159,13 +168,46 @@ Read `agent.go` first.
 These paths are under `~/.omega`. The `plugins/` folder in the source is what gets built into the binary.
 
 - **Turn a plugin off:** set `"disabled": true` in its `plugin.json`, then `/reload`.
-- **Add a skill:** put a `.md` file in `skills/`, then `/reload`.
+- **Add a skill:** put a `.md` file in `skills/`, or a folder with a `SKILL.md` (see Skills), then `/reload`.
 - **Change the system prompt:** edit `plugins/prompt/prompts/default.md`, or add a `.md` file beside it for a new `/prompt` choice.
 - **Use another plugin folder instead:** `-plugins`. It needs a provider plugin, and a prompt plugin unless you want no system prompt.
 - **Add a plugin:** copy `examples/hello-node` into `plugins/`, then `/reload`. See PROTOCOL.md.
 - **Use an MCP server (stdio):** add `plugins/<name>/plugin.json`:
 
       {"name": "files", "protocol": "mcp", "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/some/folder"]}
+
+- **Use an MCP server (HTTP):** give its address instead. Variables named in `env` can be used in header values:
+
+      {"name": "tracker", "url": "https://example.com/mcp",
+       "headers": {"Authorization": "Bearer ${TRACKER_TOKEN}"}, "env": ["TRACKER_TOKEN"]}
+
+  This is the Streamable HTTP transport. Servers that need a browser login (OAuth), and the older SSE-only transport, are not supported.
+
+## Long sessions, project instructions and subagents
+
+Each is a standard plugin, off until you turn it on:
+
+    /plugins on instructions    follow the folder's AGENTS.md
+    /plugins on compact         summarize older turns as the context fills up
+    /plugins on subagent        let the model hand off tasks
+
+`instructions` reads `AGENTS.md` from the folder you start omega in, when it starts.
+
+`compact` acts at 80% of the model's context window, or at 100,000 tokens if the provider does not give it; set `OMEGA_COMPACT_AT` (in tokens) to choose. The session file keeps everything. Summaries are kept in `~/.omega/compact/`, and cost a model call each. Reasoning from before a summary is not sent again.
+
+`subagent` adds the `task` tool. A subagent has the same model, tools and permissions, asks you for approval as usual, and returns only its last reply. It cannot start another. Its conversation is saved under the project's sessions, in `tasks/`.
+
+When the model asks for several tools at once, those that only read (reading files, the web, skills, subagents, and MCP tools marked read-only) run at the same time. The rest run one at a time, in order, across subagents too.
+
+## Skills
+
+The `skills` plugin takes a markdown file whose first line is `description: when to use it`, or a folder in the style of Claude Code:
+
+    skills/release-notes/
+      SKILL.md        --- name, description --- and then the instructions
+      collect.sh      scripts and files the instructions use
+
+The model sees each name and description, and loads the rest when a task fits. Scripts run through `run_command`, so turn `system` on, and you are asked before they run.
 
 ## Folders
 
@@ -198,7 +240,13 @@ omega remembers this for the folder you started it in, in `~/.omega/projects.jso
 
 ## Sharing plugins
 
-A plugin is a folder, so share it by copying or `git clone`-ing it into `~/.omega/plugins/` (you, in every project) or a project's `.omega/plugins/` (its team).
+A plugin is a folder, so share it as a git repository with `plugin.json` at its top:
+
+    omega plugin add <git url>      # into ~/.omega/plugins, after showing what it runs
+    omega plugin update [name]      # show what changed, then ask
+    omega plugin list
+
+Then `/reload`. You can also copy a folder there, or into a project's `.omega/plugins/` (its team).
 
 A project's plugins cannot replace one of yours of the same name, and their hooks run before `permissions` (a `priority` above 999 counts as 999). Python plugins can `from omega_plugin import Plugin` from any folder.
 
@@ -215,13 +263,14 @@ Traces always go to `~/.omega/traces.jsonl`. Set `OTEL_EXPORTER_OTLP_ENDPOINT` (
 ## Safety
 
 - Plugins run with your full user rights. Only install, or trust, ones you have read.
+- `AGENTS.md` and project skills are text the model is told to follow. Read them in a folder you did not write.
 - `permissions` is a seat belt, not a sandbox: text rules can be worked around. For unattended work, run omega in a container or VM.
 - If a `fail_closed` plugin crashes, tool calls are blocked instead of let through.
 - Plugins see only the environment variables their manifest lists.
 
 ## Not built yet
 
-A web interface, installing plugins from inside omega, context compaction for long sessions (the `before_model` hook is the place for it), subagents, parallel tool calls, MCP over HTTP.
+A web interface, and browser logins (OAuth) for MCP servers.
 
 ## Test
 

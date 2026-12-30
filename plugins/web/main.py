@@ -88,7 +88,7 @@ class Text(html.parser.HTMLParser):
 
 
 @p.tool("web_search", "Search the web. Returns titles, addresses and snippets. Read pages with web_fetch before relying on them.",
-        {"query": {"type": "string"}, "count": {"type": "integer", "description": "1 to 20. Default 8."}}, ["query"])
+        {"query": {"type": "string"}, "count": {"type": "integer", "description": "1 to 20. Default 8."}}, ["query"], parallel=True)
 def web_search(args, call):
     n = max(1, min(int(args.get("count", 8)), 20))
     q = urllib.parse.quote(args["query"])
@@ -106,7 +106,7 @@ def web_search(args, call):
 
 
 @p.tool("web_fetch", "Read a web page as text.",
-        {"url": {"type": "string"}, "offset": {"type": "integer", "description": "Character to start from, for long pages."}}, ["url"])
+        {"url": {"type": "string"}, "offset": {"type": "integer", "description": "Character to start from, for long pages."}}, ["url"], parallel=True)
 def web_fetch(args, call):
     check_public(args["url"])
     body, kind, final = get(args["url"])

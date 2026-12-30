@@ -29,6 +29,11 @@ type Manifest struct {
 	Env        []string `json:"env"`         // variable names it may see
 	Disabled   bool     `json:"disabled"`
 
+	// For an MCP server over HTTP, in place of command. Header values may use
+	// ${NAME} for a variable listed in env.
+	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+
 	pin string // hash the folder must still have, for a project plugin
 	sdk string // folder of the Python helper
 }
@@ -37,6 +42,8 @@ type Tool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Parallel    bool            `json:"parallel,omitempty"` // may run beside other such tools
+	Spawns      bool            `json:"agent,omitempty"`    // starts subagents, so they do not get it
 
 	plugin *Plugin
 	remote string // name on the plugin's side
@@ -78,6 +85,7 @@ type Plugin struct {
 	mu      sync.Mutex
 	nextID  int
 	pending map[string]chan rpcMsg
+	serving map[string]context.Context // of each request the plugin is answering
 
 	Commands []Command // slash commands this plugin offers
 }
@@ -117,6 +125,13 @@ var baseEnv = []string{"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TERM", "USER
 	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE"}
 
 func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (*Plugin, error) {
+	var bridgeEnv []string
+	if m.URL != "" {
+		var err error
+		if m, bridgeEnv, err = httpBridge(m); err != nil {
+			return nil, err
+		}
+	}
 	if len(m.Command) == 0 {
 		return nil, errors.New("plugin.json has no command")
 	}
@@ -137,6 +152,7 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
+	cmd.Env = append(cmd.Env, bridgeEnv...)
 	detach(cmd)
 
 	logDir := filepath.Join(stateDir, "logs")
@@ -167,7 +183,7 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 	}
 	p := &Plugin{Manifest: m, Dir: dir, cmd: cmd, out: make(chan []byte, 1024),
 		quit: make(chan struct{}), dead: make(chan struct{}),
-		pending: map[string]chan rpcMsg{}, streams: map[string]func(string, string){}, Hooks: map[string]bool{}, Events: map[string]bool{}}
+		pending: map[string]chan rpcMsg{}, serving: map[string]context.Context{}, streams: map[string]func(string, string){}, Hooks: map[string]bool{}, Events: map[string]bool{}}
 	go p.writeLoop(stdin)
 	go p.readLoop(stdout)
 
@@ -238,13 +254,20 @@ func (p *Plugin) initMCP(ctx context.Context) error {
 			return err
 		}
 		var r struct {
-			Tools      []Tool `json:"tools"`
+			Tools []struct {
+				Tool
+				Annotations struct {
+					ReadOnly bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
 			NextCursor string `json:"nextCursor"`
 		}
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return err
 		}
-		for _, t := range r.Tools {
+		for _, listed := range r.Tools {
+			t := listed.Tool
+			t.Parallel, t.Spawns = listed.Annotations.ReadOnly, false
 			// Prefixed, so two MCP servers can both offer a "search".
 			t.plugin, t.remote = p, t.Name
 			t.Name = p.Name + "__" + t.Name
@@ -310,6 +333,11 @@ func (p *Plugin) dispatch(m rpcMsg) {
 			return
 		}
 		reply := rpcMsg{JSONRPC: "2.0", ID: m.ID}
+		// An MCP server, which may be anyone's, gets no use of your model.
+		if p.Protocol != "mcp" && (m.Method == "model/complete" || m.Method == "agent/run") {
+			go p.serve(m) // it takes a while, and reading must go on
+			return
+		}
 		if m.Method == "ping" {
 			reply.Result = json.RawMessage(`{}`)
 		} else {
@@ -328,6 +356,47 @@ func (p *Plugin) dispatch(m rpcMsg) {
 	p.mu.Unlock()
 	if ch != nil {
 		ch <- m
+	}
+}
+
+// serve answers a plugin that asks to use the model while omega waits for it:
+// "model/complete" {system, prompt} or "agent/run" {prompt}, with the id of
+// omega's request in requestId. Both answer {"text": ...}.
+func (p *Plugin) serve(m rpcMsg) {
+	var in struct {
+		RequestID json.RawMessage `json:"requestId"`
+		System    string          `json:"system"`
+		Prompt    string          `json:"prompt"`
+	}
+	text, err := "", json.Unmarshal(m.Params, &in)
+	if err == nil {
+		p.mu.Lock()
+		ctx := p.serving[string(in.RequestID)]
+		p.mu.Unlock()
+		var a *Agent
+		if ctx != nil {
+			a, _ = ctx.Value(agentKey{}).(*Agent)
+		}
+		switch {
+		case a == nil:
+			err = errors.New("the model can only be used while serving a hook or tool call of a turn")
+		case m.Method == "agent/run":
+			text, err = a.subagent(ctx, in.Prompt)
+		default:
+			text, err = a.summarize(ctx, in.System, in.Prompt)
+		}
+	}
+	reply := rpcMsg{JSONRPC: "2.0", ID: m.ID}
+	if err != nil {
+		reply.Error = &rpcError{-32603, err.Error()}
+	} else {
+		reply.Result, _ = json.Marshal(map[string]string{"text": text})
+	}
+	b, _ := json.Marshal(reply)
+	select {
+	case p.out <- append(b, '\n'):
+	case <-p.dead:
+	case <-p.quit:
 	}
 }
 
@@ -370,6 +439,7 @@ func (p *Plugin) CallStream(ctx context.Context, method string, params any, onDe
 	n := p.nextID
 	id := fmt.Sprint(n)
 	p.pending[id] = ch
+	p.serving[id] = ctx
 	p.mu.Unlock()
 	if onDelta != nil {
 		p.streamMu.Lock()
@@ -382,6 +452,7 @@ func (p *Plugin) CallStream(ctx context.Context, method string, params any, onDe
 		p.streamMu.Unlock()
 		p.mu.Lock()
 		delete(p.pending, id)
+		delete(p.serving, id)
 		p.mu.Unlock()
 	}()
 	b, _ := json.Marshal(rpcMsg{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: pb})

@@ -63,7 +63,7 @@ def run_command(args, call):
 
 @p.tool("read_file", "Read a text file, with line numbers.",
         {"path": {"type": "string"}, "offset": {"type": "integer", "description": "First line, from 1."},
-         "limit": {"type": "integer", "description": "Number of lines. Default 1000."}}, ["path"])
+         "limit": {"type": "integer", "description": "Number of lines. Default 1000."}}, ["path"], parallel=True)
 def read_file(args, call):
     start = max(1, int(args.get("offset", 1)))
     limit = max(1, int(args.get("limit", 1000)))

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 )
 
 type App struct {
@@ -111,6 +112,23 @@ func (a *App) contextWindow() func() int {
 			}
 		}
 		return 0
+	}
+}
+
+// window is contextWindow for the agent loop, which asks before every call.
+func (a *App) window() func() int {
+	var mu sync.Mutex
+	known := map[string]int{}
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		key := a.Model.provider + "/" + a.Model.model
+		size, asked := known[key]
+		if !asked {
+			size = a.contextWindow()()
+			known[key] = size
+		}
+		return size
 	}
 }
 

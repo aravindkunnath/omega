@@ -1,0 +1,7 @@
+{
+  "name": "compact",
+  "command": ["python3", "${PLUGIN_DIR}/main.py"],
+  "priority": 900,
+  "timeout_ms": 600000,
+  "env": ["OMEGA_COMPACT_AT"]
+}

@@ -314,7 +314,7 @@ func (a *App) open(path string) error {
 	}
 	a.Agent.Session.f.Close()
 	a.Agent.Session = s
-	a.Agent.Spent = Spend{}
+	a.Agent.Spent, a.Agent.lastTokens = Spend{}, 0
 	return nil
 }
 

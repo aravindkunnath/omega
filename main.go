@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/x/term"
@@ -21,6 +22,20 @@ import (
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "provider" { // started as a provider plugin
 		if err := serveProvider(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "mcp-http" { // the bridge to an MCP server's URL
+		if err := serveMCPHTTP(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "plugin" {
+		if err := pluginCommand(os.Args[2:], os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
 		}
@@ -61,6 +76,13 @@ func run() error {
 	system := flag.String("system", set.System, "file to use as the system prompt")
 	maxSteps := flag.Int("max-steps", cmp.Or(set.MaxSteps, 50), "model calls allowed per prompt")
 	plain := flag.Bool("plain", set.Plain, "line-by-line interface instead of the full screen one")
+	budgetDefault := set.Budget
+	if v := os.Getenv("OMEGA_BUDGET"); v != "" {
+		if budgetDefault, err = strconv.ParseFloat(v, 64); err != nil {
+			return fmt.Errorf("OMEGA_BUDGET must be a number of dollars, not %q", v)
+		}
+	}
+	budget := flag.Float64("budget", budgetDefault, "dollars one prompt may cost, 0 for no limit (also OMEGA_BUDGET)")
 	var headers headerFlag
 	flag.Var(&headers, "header", `extra HTTP header for model requests, "Name: value" (repeatable; also OMEGA_HEADERS)`)
 	flag.Parse()
@@ -78,13 +100,6 @@ func run() error {
 	}
 	if err := install(state, "sdk", warn); err != nil {
 		return err
-	}
-	if err := install(state, "prices.json", warn); err != nil {
-		return err
-	}
-	prices, err := readPrices(filepath.Join(state, "prices.json"))
-	if err != nil {
-		warn("no cost estimates: " + err.Error())
 	}
 	if *plugins == filepath.Join(state, "plugins") {
 		if err := install(state, "plugins", warn); err != nil {
@@ -146,7 +161,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	a := &Agent{Host: host, Prices: prices, MaxSteps: *maxSteps, Session: sess,
+	a := &Agent{Host: host, MaxSteps: *maxSteps, Budget: *budget, Session: sess,
 		Say:    func(s string) { fmt.Println("\n" + clean(s)) },
 		Status: func(s string) { fmt.Fprintln(os.Stderr, "  · "+clean(s)) },
 		Ask:    asker(in)}
@@ -167,7 +182,7 @@ func run() error {
 	app := &App{Agent: a, added: added, pluginDir: *plugins, stateDir: state, sessionDir: sessions, overrides: overrides,
 		optional: optional, choices: choices, project: cwd, notice: notice}
 	app.Model = &remoteModel{host: app.host, effort: *effort}
-	a.Provider = app.Model
+	a.Provider, a.Window = app.Model, app.window()
 	if err := app.use(context.Background(), *provider, *model); err != nil {
 		return err
 	}

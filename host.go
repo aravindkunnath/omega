@@ -241,6 +241,9 @@ func (h *Host) ProviderPlugin(provider string) *Plugin {
 	return nil
 }
 
+// parallel says whether a tool may run at the same time as others.
+func (h *Host) parallel(name string) bool { return h.byName[name].Parallel }
+
 // ActiveTools are the tools the model is offered.
 func (h *Host) ActiveTools() []Tool {
 	out := []Tool{}

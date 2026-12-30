@@ -2,8 +2,9 @@ package main
 
 // Newer Claude models reject replayed thinking if the system prompt or tools
 // changed since it was written. Both can change here (/prompt, /tools,
-// /plugins, a new date on resume), so each thinking block is tagged with what it
-// was written under, and stale ones are left out of later requests.
+// /plugins, a new date on resume), and so can the history (compaction), so each
+// thinking block is tagged with what it was written under, and stale ones are
+// left out of later requests.
 
 import (
 	"crypto/sha256"
@@ -14,11 +15,14 @@ import (
 
 const prefixKey = "_prefix" // only in session files, never sent to a model
 
-func prefixID(system string, tools []Tool) string {
+// first is the first message sent. A before_model hook that rewrites history,
+// such as compaction, changes it.
+func prefixID(system string, tools []Tool, first Message) string {
 	b, _ := json.Marshal(struct {
 		S string
 		T []Tool
-	}{system, tools})
+		F Message
+	}{system, tools, first})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
 }

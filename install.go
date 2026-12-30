@@ -19,7 +19,7 @@ import (
 	"strings"
 )
 
-//go:embed plugins sdk prices.json
+//go:embed plugins sdk
 var standard embed.FS
 
 // install brings the files under top ("plugins" or "sdk") in dir up to date.

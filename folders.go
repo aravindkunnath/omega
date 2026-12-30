@@ -153,6 +153,12 @@ func reviewPlugins(root pluginRoot, in *bufio.Reader, out io.Writer) error {
 		}
 		// %q, so the manifest cannot fake lines of this question.
 		fmt.Fprintf(out, "\nThis project has a new or changed plugin: %q\n  runs: %q\n", dir, m.Command)
+		if m.URL != "" {
+			fmt.Fprintf(out, "  connects to: %q\n", m.URL)
+			if len(m.Headers) > 0 {
+				fmt.Fprintf(out, "  sends headers: %q\n", m.Headers)
+			}
+		}
 		if len(m.Env) > 0 {
 			fmt.Fprintf(out, "  reads these variables: %q\n", m.Env)
 		}

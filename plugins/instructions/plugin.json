@@ -1,0 +1,5 @@
+{
+  "name": "instructions",
+  "command": ["python3", "${PLUGIN_DIR}/main.py"],
+  "priority": -50
+}

@@ -26,6 +26,8 @@ type Settings struct {
 	Effort   string `json:"effort"`
 	MaxSteps int    `json:"maxSteps"`
 	Plain    bool   `json:"plain"`
+	// Dollars one prompt may cost. A project can only lower it.
+	Budget float64 `json:"budget"`
 
 	// Only read from your own file. A project folder may come from someone
 	// else, and these could send your API key elsewhere or run their code.
@@ -104,6 +106,9 @@ func loadSettings(home, cwd string, warn func(string)) (Settings, error) {
 			all.MaxSteps = s.MaxSteps
 		}
 		all.Plain = all.Plain || s.Plain
+		if s.Budget > 0 && (all.Budget <= 0 || s.Budget < all.Budget) {
+			all.Budget = s.Budget
+		}
 	}
 	return all, nil
 }

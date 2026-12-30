@@ -28,8 +28,10 @@ type (
 	usageMsg  struct {
 		in, out int
 		cost    string // total so far, "" if unknown
+		cached  int    // part of in read from the prompt cache
 	}
-	windowMsg struct {
+	sideUsageMsg usageMsg // a call outside the conversation, which does not fill its context
+	windowMsg    struct {
 		model string
 		size  int
 	}
@@ -110,6 +112,7 @@ type tui struct {
 	frame         int
 	inTokens      int            // input tokens of every request so far
 	cost          string         // of every request so far
+	cached        int            // the part of inTokens read from the cache
 	outTokens     int            // output tokens, likewise
 	used          int            // how much of the context the last request filled
 	model         string         // provider/model in use
@@ -196,7 +199,11 @@ func (m *tui) findWindow() tea.Cmd {
 
 // usage is the token part of the status line.
 func (m *tui) usage() string {
-	s := fmt.Sprintf(" | in %s out %s", thousands(m.inTokens), thousands(m.outTokens))
+	s := " | in " + thousands(m.inTokens)
+	if m.cached > 0 {
+		s += " (" + thousands(m.cached) + " cached)"
+	}
+	s += " out " + thousands(m.outTokens)
 	if m.cost != "" {
 		s += " | " + m.cost
 	}
@@ -273,8 +280,11 @@ func (m *tui) update(msg tea.Msg) tea.Cmd {
 	case statusMsg:
 		m.add(dimStyle, "· "+string(msg))
 	case usageMsg:
-		m.inTokens, m.outTokens, m.used = m.inTokens+msg.in, m.outTokens+msg.out, msg.in+msg.out
-		m.cost = msg.cost
+		m.inTokens, m.outTokens = m.inTokens+msg.in, m.outTokens+msg.out
+		m.used, m.cost, m.cached = msg.in+msg.out, msg.cost, m.cached+msg.cached
+	case sideUsageMsg:
+		m.inTokens, m.outTokens, m.cost = m.inTokens+msg.in, m.outTokens+msg.out, msg.cost
+		m.cached += msg.cached
 	case windowMsg:
 		m.windows[msg.model] = msg.size
 	case doneMsg:
@@ -499,6 +509,7 @@ func (m *tui) result(msg resultMsg) tea.Cmd {
 	}
 	if r.Reset {
 		m.log, m.live, m.inTokens, m.outTokens, m.used, m.cost = m.replay(), "", 0, 0, 0, ""
+		m.cached = 0
 		m.render()
 		m.view.GotoBottom()
 	}
@@ -689,7 +700,13 @@ func runTUI(app *App, opts ...tea.ProgramOption) error {
 	a.Say = func(s string) { p.Send(sayMsg(s)) }
 	a.Delta = func(s string) { p.Send(deltaMsg(s)) }
 	a.Status = func(s string) { p.Send(statusMsg(s)) }
-	a.Usage = func(in, out int) { p.Send(usageMsg{in, out, a.Spent.String()}) }
+	a.Usage = func(in, out, cached int, side bool) {
+		if side {
+			p.Send(sideUsageMsg{in, out, a.Spent.String(), cached})
+		} else {
+			p.Send(usageMsg{in, out, a.Spent.String(), cached})
+		}
+	}
 	think := func(s string) { p.Send(thinkMsg(s)) }
 	a.Ask = func(tool, reason string, in json.RawMessage) bool {
 		reply := make(chan bool, 1)

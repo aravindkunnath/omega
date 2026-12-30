@@ -24,8 +24,14 @@
 A command may return a string, or a dict with "output" and optionally "quit",
 "prompt" (replaces this plugin's system prompt) and "options" (shown as a menu).
 
+A tool, or a hook taking (payload, call), can use the user's model while it
+runs: call.complete(system, prompt) is one reply, and call.agent(prompt) a
+subagent with the user's tools. Both count against the budget.
+
     p.run()
 """
+import inspect
+import itertools
 import json
 import os
 import signal
@@ -46,7 +52,16 @@ class Call:
         if self._send:
             self._send(text, kind)
 
+    def complete(self, system, prompt):
+        """One reply from the model omega is using, with no tools."""
+        return self._ask("model/complete", {"system": system, "prompt": prompt})["text"]
+
+    def agent(self, prompt):
+        """Run a subagent on the task and return its last reply."""
+        return self._ask("agent/run", {"prompt": prompt})["text"]
+
     def __init__(self):
+        self._ask = None
         self._send = None
         self.cancelled = threading.Event()
         self._callbacks = []
@@ -77,12 +92,17 @@ class Plugin:
         self._calls = {}
         self._providers, self._provider_specs = {}, []
         self._lock = threading.Lock()
+        self._waiting = {}  # our requests to omega, by id
+        self._ids = itertools.count(1)
 
-    def tool(self, name, description, properties=None, required=()):
+    def tool(self, name, description, properties=None, required=(), parallel=False, agent=False):
+        """parallel: it only reads, so it may run beside others. agent: it
+        starts subagents, which therefore do not get it."""
         def wrap(fn):
             self._tools[name] = fn
             self._specs.append({"name": name, "description": description, "inputSchema": {
-                "type": "object", "properties": properties or {}, "required": list(required)}})
+                "type": "object", "properties": properties or {}, "required": list(required)},
+                **({"parallel": True} if parallel else {}), **({"agent": True} if agent else {})})
             self._required = getattr(self, "_required", {})
             self._required[name] = list(required)
             return fn
@@ -120,8 +140,15 @@ class Plugin:
             except ValueError:
                 continue
             method, params = msg.get("method"), msg.get("params") or {}
-            if "id" in msg:
+            if "id" in msg and method is None:  # omega's answer to a request of ours
+                with self._lock:
+                    waiting = self._waiting.pop(msg["id"], None)
+                if waiting:
+                    waiting[1].update(msg)
+                    waiting[0].set()
+            elif "id" in msg:
                 call = Call()
+                call._ask = lambda name, args, id_=msg["id"]: self._request(name, {**args, "requestId": id_})
                 call._send = lambda text, kind, id_=msg["id"]: self._write(
                     {"jsonrpc": "2.0", "method": "delta", "params": {"requestId": id_, "kind": kind, "text": text}})
                 with self._lock:
@@ -139,8 +166,21 @@ class Plugin:
                     call.cancel()
         with self._lock:  # omega is closing
             open_calls = list(self._calls.values())
+            for event, _ in self._waiting.values():
+                event.set()
         for call in open_calls:
             call.cancel()
+
+    def _request(self, method, params):
+        event, reply = threading.Event(), {}
+        with self._lock:
+            id_ = f"p{next(self._ids)}"
+            self._waiting[id_] = (event, reply)
+        self._write({"jsonrpc": "2.0", "id": id_, "method": method, "params": params})
+        event.wait()
+        if "result" not in reply:
+            raise ToolError(reply.get("error", {}).get("message", "omega closed"))
+        return reply["result"]
 
     def _answer(self, id_, method, params, call):
         reply = {"jsonrpc": "2.0", "id": id_}
@@ -175,7 +215,10 @@ class Plugin:
                 return {"models": [m if isinstance(m, dict) else {"id": m} for m in models]}
             return fn(params, call)
         if method == "hook":
-            return self._hooks[params["name"]](params["payload"]) or {}
+            fn = self._hooks[params["name"]]
+            if len(inspect.signature(fn).parameters) > 1:
+                return fn(params["payload"], call) or {}
+            return fn(params["payload"]) or {}
         if method == "tools/call":
             name, args = params["name"], params.get("arguments") or {}
             missing = [k for k in self._required[name] if k not in args]

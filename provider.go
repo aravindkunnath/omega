@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -75,7 +76,7 @@ type Response struct {
 	InTokens  int // all input tokens, cached ones included
 	OutTokens int
 	// Parts of InTokens that were read from or written to the prompt cache,
-	// which are priced differently.
+	// which providers charge for differently.
 	CacheRead, CacheWrite int
 	Cost                  *float64 // dollars, if the provider says; nil if not
 }
@@ -203,7 +204,7 @@ func (a *anthropic) Complete(ctx context.Context, r Request) (*Response, error) 
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": t.InputSchema})
 	}
 	body := map[string]any{
-		"model": a.model, "max_tokens": 16000, "messages": r.Messages, "tools": tools,
+		"model": a.model, "max_tokens": 16000, "messages": cachedHistory(r.Messages), "tools": tools,
 	}
 	if r.System != "" { // caches the tools and system prompt between calls
 		body["system"] = []map[string]any{{"type": "text", "text": r.System, "cache_control": map[string]string{"type": "ephemeral"}}}
@@ -245,6 +246,28 @@ func (a *anthropic) Complete(ctx context.Context, r Request) (*Response, error) 
 	u := out.Usage
 	return &Response{Content: out.Content, Stop: out.Stop, InTokens: u.In + u.Read + u.Create, OutTokens: u.Out,
 		CacheRead: u.Read, CacheWrite: u.Create}, nil
+}
+
+// cachedHistory marks the ends of the last two user messages as cache
+// breakpoints. The last one stores the conversation so far; the one before is
+// where the previous call stored it, so it is found however much was added. With
+// the one on the system prompt, that is 3 of the 4 the API allows.
+func cachedHistory(msgs []Message) []Message {
+	out := slices.Clone(msgs)
+	for i, marked := len(out)-1, 0; i >= 0 && marked < 2; i-- {
+		n := len(out[i].Content) - 1
+		if out[i].Role != "user" || n < 0 || out[i].Content[n].raw != nil {
+			continue
+		}
+		b, err := json.Marshal(out[i].Content[n])
+		if err != nil {
+			continue
+		}
+		out[i].Content = slices.Clone(out[i].Content)
+		out[i].Content[n].raw = append(b[:len(b)-1], `,"cache_control":{"type":"ephemeral"}}`...)
+		marked++
+	}
+	return out
 }
 
 // ---- OpenAI-compatible chat completions ----
@@ -290,6 +313,10 @@ func (o *openai) Complete(ctx context.Context, r Request) (*Response, error) {
 		msgs = append(msgs, msg)
 	}
 	body := map[string]any{"model": o.model, "messages": msgs}
+	// Claude caches only when asked, through OpenRouter too.
+	if o.name == "openrouter" && strings.HasPrefix(o.model, "anthropic/") {
+		body["cache_control"] = map[string]string{"type": "ephemeral"}
+	}
 	if r.Effort != "" {
 		if o.name == "openrouter" {
 			body["reasoning"] = map[string]string{"effort": r.Effort}
