@@ -155,6 +155,9 @@ func (a *App) efforts() []string {
 // setPlugin turns one plugin on or off. Turning off a fail_closed plugin (a
 // guard) needs confirmed, as nothing else takes its place.
 func (a *App) setPlugin(ctx context.Context, name string, on, confirmed bool) error {
+	if err := a.idle(); err != nil {
+		return err
+	}
 	h := a.Agent.Host
 	if on {
 		if err := h.Enable(ctx, name); err != nil {
@@ -186,6 +189,9 @@ var errGuard = errors.New("this plugin is a guard (fail_closed)")
 
 // reload restarts every plugin, keeping what was turned on or off.
 func (a *App) reload(ctx context.Context, warn func(string)) error {
+	if err := a.idle(); err != nil {
+		return err
+	}
 	old := a.Agent.Host
 	next, err := loadPlugins(ctx, a.pluginDir, a.stateDir, a.overrides, warn, a.added...)
 	if err != nil {
@@ -203,6 +209,14 @@ func (a *App) reload(ctx context.Context, warn func(string)) error {
 	next.offTools = old.offTools
 	a.Agent.Host = next
 	old.Stop()
+	return nil
+}
+
+// idle refuses to change the plugins and tools that background tasks are using.
+func (a *App) idle() error {
+	if n := a.Agent.Running(); n > 0 {
+		return fmt.Errorf("%d background task(s) are running: wait, or /tasks stop", n)
+	}
 	return nil
 }
 

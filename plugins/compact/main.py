@@ -22,9 +22,12 @@ p = Plugin()
 
 def size(messages):
     """A rough count of tokens: about four characters each. Signatures and
-    encrypted reasoning are long but cost little, so they are left out."""
-    return len(json.dumps([[{k: v for k, v in b.items() if k not in ("signature", "data")}
-                            for b in m["content"]] for m in messages])) // 4
+    encrypted reasoning are long but cost little, so they are left out, and an
+    image or PDF counts as a fixed amount rather than by its encoded length."""
+    blocks = [b for m in messages for b in m["content"]]
+    files = sum(len(b.get("files", ())) + (b["type"] in ("image", "document")) for b in blocks)
+    return len(json.dumps([{k: v for k, v in b.items() if k not in ("signature", "data", "source", "files")}
+                           for b in blocks])) // 4 + 1600 * files
 
 
 def digest(messages):
@@ -78,6 +81,8 @@ def transcript(messages):
                 lines.append(f"{m['role']}: {b['text']}")
             elif b["type"] == "tool_use":
                 lines.append(f"assistant called {b['name']}: {json.dumps(b.get('input'))[:1000]}")
+            elif b["type"] in ("image", "document"):
+                lines.append(f"{m['role']} attached a {b['type']} {b.get('title', '')}")
             elif b["type"] == "tool_result":
                 lines.append(f"tool result{' (error)' if b.get('is_error') else ''}: {b.get('content', '')[:2000]}")
     return "\n\n".join(lines)

@@ -50,6 +50,8 @@ func init() {
 		{"tools", "[on|off name]", "Turn tools on or off", (*App).cmdTools},
 		{"plugins", "[on|off name]", "Turn plugins on or off", (*App).cmdPlugins},
 		{"reload", "", "Restart all plugins", (*App).cmdReload},
+		{"plan", "[on|off]", "Turn plan mode on or off", (*App).cmdPlan},
+		{"tasks", "[stop [id]]", "List or stop background tasks", (*App).cmdTasks},
 		{"new", "", "Start a new conversation", (*App).cmdNew},
 		{"resume", "[file]", "Continue an earlier conversation", (*App).cmdResume},
 		{"session", "", "Show the session file and cost", func(a *App, _ context.Context, _ []string) Result {
@@ -66,6 +68,7 @@ func (a *App) CommandList() (out []Item) {
 	}
 	// The screen-only toggle is listed here so that it completes too.
 	out = append(out, Item{Label: "/thinking", Detail: "Show or hide reasoning (Ctrl-T)", Run: "/thinking"})
+	out = append(out, Item{Label: "/paste", Detail: "Attach the clipboard's image (Ctrl-V)", Run: "/paste"})
 	for _, c := range a.host().Commands {
 		if !slices.ContainsFunc(out, func(i Item) bool { return i.Label == "/"+c.Name }) {
 			out = append(out, Item{Label: "/" + c.Name, Detail: c.Description, Run: "/" + c.Name})
@@ -83,8 +86,8 @@ func (a *App) Command(ctx context.Context, line string) Result {
 			return b.run(a, ctx, strings.Fields(args))
 		}
 	}
-	if name == "thinking" { // the full screen interface handles it itself
-		return Result{Out: "reasoning is only shown in the full screen interface"}
+	if name == "thinking" || name == "paste" { // the full screen interface handles these itself
+		return Result{Out: "/" + name + " is only in the full screen interface"}
 	}
 	for _, c := range a.host().Commands {
 		if c.Name != name {
@@ -111,6 +114,35 @@ func (a *App) Command(ctx context.Context, line string) Result {
 		return res
 	}
 	return Result{Out: "unknown command: " + name + ". Try /help"}
+}
+
+func (a *App) cmdPlan(_ context.Context, args []string) Result {
+	on := !a.Agent.Planning()
+	if len(args) > 0 {
+		if args[0] != "on" && args[0] != "off" {
+			return Result{Out: "/plan, /plan on or /plan off"}
+		}
+		on = args[0] == "on"
+	}
+	a.Agent.SetPlan(on)
+	if on {
+		return Result{Out: "plan mode on: only tools that read will run, until you approve a plan or type /plan"}
+	}
+	return Result{Out: "plan mode off"}
+}
+
+func (a *App) cmdTasks(_ context.Context, args []string) Result {
+	if len(args) == 0 {
+		return Result{Out: a.Agent.listTasks()}
+	}
+	if args[0] != "stop" {
+		return Result{Out: "/tasks, /tasks stop or /tasks stop <id>"}
+	}
+	id := ""
+	if len(args) > 1 {
+		id = args[1]
+	}
+	return Result{Out: fmt.Sprintf("stopped %d task(s)", a.Agent.StopTasks(id))}
 }
 
 func (a *App) cmdHelp(context.Context, []string) Result {
@@ -208,6 +240,9 @@ func (a *App) cmdTools(_ context.Context, args []string) Result {
 	h := a.host()
 	note := ""
 	if len(args) == 2 && (args[0] == "on" || args[0] == "off") {
+		if err := a.idle(); err != nil {
+			return Result{Out: err.Error()}
+		}
 		if _, ok := h.byName[args[1]]; !ok {
 			return Result{Out: "no tool named " + args[1]}
 		}
@@ -312,6 +347,8 @@ func (a *App) open(path string) error {
 	if err != nil {
 		return err
 	}
+	a.Agent.forgetTasks()
+	a.Agent.wasPlanning = false
 	a.Agent.Session.f.Close()
 	a.Agent.Session = s
 	a.Agent.Spent, a.Agent.lastTokens = Spend{}, 0

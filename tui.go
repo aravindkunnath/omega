@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,6 +40,15 @@ type (
 	resultMsg struct {
 		res  Result
 		line string
+	}
+	questionMsg struct {
+		q     Question
+		reply chan string // "" is no answer
+	}
+	pasteMsg struct {
+		path string
+		err  error
+		key  bool // by Ctrl-V, which otherwise pastes text
 	}
 	askMsg struct {
 		tool, reason string
@@ -103,6 +113,8 @@ type tui struct {
 	last          time.Time          // when the last message was sent or received
 	cancel        context.CancelFunc // set while a turn or command is running
 	ask           *askMsg            // set while waiting for approval
+	question      *questionMsg       // set while waiting for an answer
+	chosen        map[int]bool       // options ticked, when several may be
 	choice        int                // highlighted answer
 	draft         string             // input set aside during an approval
 	always        map[string]bool
@@ -125,6 +137,8 @@ type tui struct {
 	start   func(ctx context.Context, text string)   // runs one turn, then sends doneMsg
 	command func(ctx context.Context, line string) Result
 	replay  func() []entry // the current conversation
+	allow   func(tool string)
+	paste   func() (string, error) // saves the clipboard's image; may be nil
 }
 
 func (m *tui) add(style lipgloss.Style, text string) { m.push(entry{style: style, text: clean(text)}) }
@@ -255,7 +269,7 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *tui) update(msg tea.Msg) tea.Cmd {
 	switch msg.(type) {
-	case sayMsg, deltaMsg, thinkMsg, statusMsg, askMsg, doneMsg:
+	case sayMsg, deltaMsg, thinkMsg, statusMsg, askMsg, questionMsg, doneMsg:
 		m.last = time.Now()
 	}
 	switch msg := msg.(type) {
@@ -288,7 +302,10 @@ func (m *tui) update(msg tea.Msg) tea.Cmd {
 	case windowMsg:
 		m.windows[msg.model] = msg.size
 	case doneMsg:
-		m.cancel, m.ask = nil, nil
+		m.cancel, m.ask, m.question = nil, nil, nil
+		if m.refresh != nil { // plan mode may have been left
+			m.title, m.commands = m.refresh()
+		}
 		if errors.Is(msg.err, context.Canceled) {
 			m.add(dimStyle, "(stopped)")
 		} else if msg.err != nil {
@@ -296,8 +313,24 @@ func (m *tui) update(msg tea.Msg) tea.Cmd {
 		}
 	case resultMsg:
 		return m.result(msg)
+	case questionMsg:
+		m.question, m.draft, m.choice, m.chosen, m.menu = &msg, m.input.Value(), 0, map[int]bool{}, nil
+		m.input.SetValue("")
+		m.add(askStyle, msg.q.Text)
+		m.view.GotoBottom()
+	case pasteMsg:
+		switch {
+		case msg.err == nil:
+			value := strings.TrimRight(m.input.Value(), " ")
+			m.input.SetValue(strings.TrimLeft(value+` @"`+msg.path+`" `, " "))
+			m.input.CursorEnd()
+		case msg.key: // no image: paste text, as Ctrl-V does
+			return textinput.Paste
+		default:
+			m.add(dimStyle, msg.err.Error())
+		}
 	case askMsg:
-		if m.always[msg.tool] {
+		if m.always[msg.tool] && msg.tool != exitPlan {
 			msg.reply <- true
 			return nil
 		}
@@ -309,7 +342,12 @@ func (m *tui) update(msg tea.Msg) tea.Cmd {
 		// Start from an empty line, so text already being typed cannot approve.
 		m.ask, m.draft, m.choice, m.menu = &msg, m.input.Value(), 0, nil
 		m.input.SetValue("")
-		m.add(askStyle, fmt.Sprintf("%s wants to run (%s):\n  %s", msg.tool, msg.reason, pretty.String()))
+		if plan := planText(msg.tool, msg.input); plan != "" {
+			m.add(askStyle, "The plan:")
+			m.add(lipgloss.NewStyle(), plan)
+		} else {
+			m.add(askStyle, fmt.Sprintf("%s wants to run (%s):\n  %s", msg.tool, msg.reason, pretty.String()))
+		}
 		m.view.GotoBottom()
 	case tea.KeyMsg:
 		return m.key(msg)
@@ -332,6 +370,9 @@ func (m *tui) key(msg tea.KeyMsg) tea.Cmd {
 			return tea.Quit
 		}
 		m.cancel()
+		if m.question != nil {
+			m.reply("")
+		}
 		if m.ask != nil {
 			m.answer("n")
 		}
@@ -347,11 +388,18 @@ func (m *tui) key(msg tea.KeyMsg) tea.Cmd {
 	if m.ask != nil {
 		return m.askKey(msg)
 	}
+	if m.question != nil {
+		return m.questionKey(msg)
+	}
 	if m.menu != nil {
 		return m.menuKey(msg)
 	}
 	hints := m.hints()
 	switch msg.String() {
+	case "ctrl+v":
+		if m.paste != nil {
+			return m.pasteCmd(true)
+		}
 	case "shift+tab":
 		if m.cancel == nil {
 			return m.run("/effort")
@@ -470,6 +518,9 @@ func (m *tui) answer(s string) {
 		ok = true
 	case "a", "always":
 		ok, m.always[m.ask.tool] = true, true
+		if m.allow != nil { // so that background tasks have it too
+			m.allow(m.ask.tool)
+		}
 	}
 	m.ask.reply <- ok
 	m.ask = nil
@@ -479,6 +530,62 @@ func (m *tui) answer(s string) {
 	} else {
 		m.add(dimStyle, "declined")
 	}
+}
+
+func (m *tui) pasteCmd(key bool) tea.Cmd {
+	paste := m.paste
+	return func() tea.Msg {
+		path, err := paste()
+		return pasteMsg{path, err, key}
+	}
+}
+
+// questionKey: the arrows pick an option, Space ticks when several may be, and
+// typed text is an answer of your own.
+func (m *tui) questionKey(msg tea.KeyMsg) tea.Cmd {
+	q, n := m.question.q, len(m.question.q.Options)
+	switch key := msg.String(); {
+	case key == "esc":
+		m.reply("")
+	case key == "up" && n > 0:
+		m.choice = (m.choice + n - 1) % n
+	case (key == "down" || key == "tab") && n > 0:
+		m.choice = (m.choice + 1) % n
+	case msg.Type == tea.KeySpace && q.Multiple && m.input.Value() == "":
+		m.chosen[m.choice] = !m.chosen[m.choice]
+	case key == "enter":
+		answer := picked(q, strings.TrimSpace(m.input.Value()))
+		if answer == "" && n > 0 {
+			var ticked []string
+			for i, o := range q.Options {
+				if m.chosen[i] {
+					ticked = append(ticked, o)
+				}
+			}
+			if len(ticked) == 0 {
+				ticked = []string{q.Options[m.choice]}
+			}
+			answer = strings.Join(ticked, ", ")
+		}
+		if answer != "" {
+			m.reply(answer)
+		}
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return cmd
+	}
+	return nil
+}
+
+func (m *tui) reply(answer string) {
+	m.question.reply <- answer
+	m.question = nil
+	m.input.SetValue(m.draft)
+	if answer == "" {
+		answer = "(no answer)"
+	}
+	m.add(youStyle, "> "+answer)
 }
 
 func (m *tui) toggleThinking() {
@@ -541,6 +648,9 @@ func (m *tui) submit() tea.Cmd {
 		m.add(dimStyle, map[bool]string{true: "showing reasoning", false: "hiding reasoning"}[m.showThinking])
 		return nil
 	}
+	if line == "/paste" && m.paste != nil {
+		return m.pasteCmd(false)
+	}
 	m.add(youStyle, "> "+line)
 	m.view.GotoBottom()
 	if strings.HasPrefix(line, "/") {
@@ -575,6 +685,26 @@ func (m *tui) popup() []string {
 		}
 	}
 	switch {
+	case m.question != nil:
+		q := m.question.q
+		keys := "arrows, then Enter · or type an answer · Esc declines"
+		if q.Multiple {
+			keys = "Space ticks, Enter sends · or type an answer · Esc declines"
+		}
+		rows = append(rows, askStyle.MaxWidth(m.width).Render(keys))
+		var items []Item
+		for i, o := range q.Options {
+			items = append(items, Item{Label: o, On: m.chosen[i]})
+		}
+		window(items, m.choice, func(it Item) string {
+			switch {
+			case !q.Multiple:
+				return ""
+			case it.On:
+				return "[x] "
+			}
+			return "[ ] "
+		})
 	case m.ask != nil:
 		selected := m.choice
 		switch strings.ToLower(strings.TrimSpace(m.input.Value())) {
@@ -634,7 +764,9 @@ func (m *tui) View() string {
 	}
 	tokens := m.usage()
 	status := m.title + tokens + age + " | /help"
-	if m.ask != nil {
+	if m.question != nil {
+		status = "waiting for your answer" + age + " | Ctrl-C stop"
+	} else if m.ask != nil {
 		status = "waiting for your approval" + age + " | Ctrl-C stop"
 	} else if m.cancel != nil {
 		s := []rune(spinner)
@@ -651,7 +783,12 @@ func (m *tui) View() string {
 func transcript(msgs []Message) (out []entry) {
 	for _, msg := range msgs {
 		for _, b := range msg.Content {
-			if b.Type == "text" && msg.Role == "user" {
+			if isMedia(b) {
+				out = append(out, entry{style: dimStyle, text: "[" + b.Type + "]"})
+			} else if b.Type == "text" && msg.Role == "user" {
+				if strings.HasPrefix(b.Text, note) {
+					continue
+				}
 				out = append(out, entry{style: youStyle, text: clean("> " + b.Text)})
 			} else if b.Type == "text" {
 				out = append(out, entry{style: lipgloss.NewStyle(), text: clean(b.Text)})
@@ -677,11 +814,17 @@ func runTUI(app *App, opts ...tea.ProgramOption) error {
 		command: app.Command,
 		replay:  func() []entry { return transcript(a.Session.Messages) },
 		refresh: func() (string, []Item) {
-			return fmt.Sprintf("%s/%s | effort %s", app.Model.provider, app.Model.model, app.effortName()), app.CommandList()
+			title := fmt.Sprintf("%s/%s | effort %s", app.Model.provider, app.Model.model, app.effortName())
+			if a.Planning() {
+				title = "PLAN MODE | " + title
+			}
+			return title, app.CommandList()
 		}}
 	m.window = func() (string, func() int) {
 		return app.Model.provider + "/" + app.Model.model, app.contextWindow()
 	}
+	m.allow = a.Allow
+	m.paste = func() (string, error) { return pasteImage(filepath.Join(app.stateDir, "pasted")) }
 	m.title, m.commands = m.refresh()
 	m.log = m.replay()
 	if app.notice != "" {
@@ -708,6 +851,16 @@ func runTUI(app *App, opts ...tea.ProgramOption) error {
 		}
 	}
 	think := func(s string) { p.Send(thinkMsg(s)) }
+	a.Question = func(q Question) (string, bool) {
+		reply := make(chan string, 1)
+		p.Send(questionMsg{q, reply})
+		select {
+		case answer := <-reply:
+			return answer, answer != ""
+		case <-turn.Done():
+			return "", false
+		}
+	}
 	a.Ask = func(tool, reason string, in json.RawMessage) bool {
 		reply := make(chan bool, 1)
 		p.Send(askMsg{tool, reason, in, reply})

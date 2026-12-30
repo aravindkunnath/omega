@@ -42,10 +42,12 @@ func calls(tools ...string) string { // name, input pairs
 	return `{"stop_reason":"tool_use","usage":{"input_tokens":1000000,"output_tokens":0},"content":[` + strings.Join(blocks, ",") + `]}`
 }
 
+var source, _ = os.Getwd()
+
 // standardPlugins loads the built-in plugins named, plus prompt and permissions.
 func standardPlugins(t *testing.T, names ...string) *Host {
 	t.Helper()
-	dir, _ := filepath.Abs("plugins")
+	dir := filepath.Join(source, "plugins") // a test may have changed folder
 	on := startingPlugins(optionalPlugins(), nil, "")
 	for _, n := range names {
 		on[n] = true

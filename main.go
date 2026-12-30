@@ -76,6 +76,7 @@ func run() error {
 	system := flag.String("system", set.System, "file to use as the system prompt")
 	maxSteps := flag.Int("max-steps", cmp.Or(set.MaxSteps, 50), "model calls allowed per prompt")
 	unsafe := flag.Bool("unsafe", false, "run plugins without the sandbox, with your full user rights")
+	planMode := flag.Bool("plan", false, "start in plan mode: look and plan, change nothing")
 	plain := flag.Bool("plain", set.Plain, "line-by-line interface instead of the full screen one")
 	budgetDefault := set.Budget
 	if v := os.Getenv("OMEGA_BUDGET"); v != "" {
@@ -97,6 +98,10 @@ func run() error {
 	state := filepath.Join(home, ".omega")
 	sessions := sessionDir(state, cwd)
 	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		return err
+	}
+	// A sandbox can only show folders that are there when it starts.
+	if err := os.MkdirAll(worktreeRoot(state), 0o700); err != nil {
 		return err
 	}
 	if err := install(state, "sdk", warn); err != nil {
@@ -174,7 +179,8 @@ func run() error {
 	a := &Agent{Host: host, MaxSteps: *maxSteps, Budget: *budget, Session: sess,
 		Say:    func(s string) { fmt.Println("\n" + clean(s)) },
 		Status: func(s string) { fmt.Fprintln(os.Stderr, "  · "+clean(s)) },
-		Ask:    asker(in)}
+	}
+	a.Ask, a.Question = asker(in, a.Allow), questioner(in)
 	midLine := false // streamed text has not been ended with a newline yet
 	a.Delta = func(s string) {
 		switch {
@@ -188,6 +194,8 @@ func run() error {
 		midLine = s != ""
 	}
 	defer func() { a.Host.Stop() }()
+	defer a.StopTasks("") // before the plugins they use
+	a.SetPlan(*planMode)
 
 	app := &App{Agent: a, added: added, pluginDir: *plugins, stateDir: state, sessionDir: sessions, overrides: overrides,
 		optional: optional, choices: choices, project: cwd, notice: notice}
@@ -210,7 +218,11 @@ func run() error {
 		fmt.Fprintln(os.Stderr, notice)
 	}
 	if *prompt != "" {
-		return turn(*prompt)
+		err := turn(*prompt)
+		if a.Running() > 0 {
+			warn("stopped the background tasks, as omega is exiting")
+		}
+		return err
 	}
 
 	if full {
@@ -250,11 +262,13 @@ const unsafeNotice = "UNSAFE: no sandbox. Plugins and the commands they run have
 func isTerminal(f *os.File) bool { return term.IsTerminal(f.Fd()) }
 
 // asker prompts on the terminal. No answer (EOF) means no.
-func asker(in *bufio.Reader) func(string, string, json.RawMessage) bool {
-	always := map[string]bool{}
+func asker(in *bufio.Reader, allow func(string)) func(string, string, json.RawMessage) bool {
 	return func(tool, reason string, input json.RawMessage) bool {
-		if always[tool] {
-			return true
+		if plan := planText(tool, input); plan != "" {
+			fmt.Printf("\n%s\n\n  Approve this plan and start work? [y]es / [n]o: ", clean(plan))
+			line, _ := in.ReadString('\n')
+			answer := strings.ToLower(strings.TrimSpace(line))
+			return answer == "y" || answer == "yes"
 		}
 		var pretty bytes.Buffer
 		if json.Indent(&pretty, input, "    ", "  ") != nil {
@@ -270,10 +284,33 @@ func asker(in *bufio.Reader) func(string, string, json.RawMessage) bool {
 		case "y", "yes":
 			return true
 		case "a", "always":
-			always[tool] = true
+			allow(tool)
 			return true
 		}
 		return false
+	}
+}
+
+// questioner asks on the terminal. No answer (EOF) is none.
+func questioner(in *bufio.Reader) func(Question) (string, bool) {
+	return func(q Question) (string, bool) {
+		fmt.Printf("\n  %s\n", q.Text)
+		for i, o := range q.Options {
+			fmt.Printf("    %d. %s\n", i+1, o)
+		}
+		how := "a number"
+		if q.Multiple {
+			how = "numbers"
+		}
+		fmt.Printf("  Type %s, or your own answer: ", how)
+		line, err := in.ReadString('\n')
+		if line = strings.TrimSpace(line); line == "" {
+			if err != nil {
+				fmt.Println()
+			}
+			return "", false
+		}
+		return picked(q, line), true
 	}
 }
 

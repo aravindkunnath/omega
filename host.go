@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -312,46 +313,64 @@ func (h *Host) Prompts() string {
 }
 
 type ToolResult struct {
-	Content string `json:"content"`
-	IsError bool   `json:"isError"`
+	Content string  `json:"content"`
+	IsError bool    `json:"isError"`
+	Files   []Block `json:"files,omitempty"` // images and PDFs
 }
 
 func (h *Host) CallTool(ctx context.Context, name string, input json.RawMessage) ToolResult {
 	t, ok := h.byName[name]
 	if h.offTools[name] {
-		return ToolResult{"the user turned this tool off: " + name, true}
+		return ToolResult{Content: "the user turned this tool off: " + name, IsError: true}
 	}
 	if !ok {
-		return ToolResult{"unknown tool: " + name, true}
+		return ToolResult{Content: "unknown tool: " + name, IsError: true}
 	}
 	raw, err := t.plugin.Call(ctx, "tools/call", map[string]any{"name": t.remote, "arguments": input})
 	if err != nil {
-		return ToolResult{err.Error(), true}
+		return ToolResult{Content: err.Error(), IsError: true}
 	}
 	var r struct {
 		Content json.RawMessage `json:"content"`
 		IsError bool            `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return ToolResult{"bad tool result: " + err.Error(), true}
+		return ToolResult{Content: "bad tool result: " + err.Error(), IsError: true}
 	}
 	var s string
 	if json.Unmarshal(r.Content, &s) == nil {
-		return ToolResult{s, r.IsError}
+		return ToolResult{Content: s, IsError: r.IsError}
 	}
-	var blocks []struct{ Type, Text string } // MCP content blocks
+	var blocks []struct{ Type, Text, Data string } // MCP content blocks
 	if err := json.Unmarshal(r.Content, &blocks); err != nil {
-		return ToolResult{"bad tool result: " + err.Error(), true}
+		return ToolResult{Content: "bad tool result: " + err.Error(), IsError: true}
 	}
 	var sb strings.Builder
+	var files []Block
+	total := 0
 	for _, b := range blocks {
-		if b.Type == "text" {
+		switch b.Type {
+		case "text":
 			sb.WriteString(b.Text + "\n")
-		} else {
+		case "image", "document":
+			data, err := base64.StdEncoding.DecodeString(b.Data)
+			var file Block
+			if total += len(data); err == nil && total > maxAttached {
+				err = errors.New("the files together are too large")
+			}
+			if err == nil {
+				file, err = mediaBlock(data, "the "+b.Type)
+			}
+			if err != nil {
+				fmt.Fprintf(&sb, "[%s not shown: %v]\n", b.Type, err)
+				continue
+			}
+			files = append(files, file)
+		default:
 			sb.WriteString("[" + b.Type + " content not shown]\n")
 		}
 	}
-	return ToolResult{strings.TrimRight(sb.String(), "\n"), r.IsError}
+	return ToolResult{Content: strings.TrimRight(sb.String(), "\n"), IsError: r.IsError, Files: files}
 }
 
 type hookReply struct {

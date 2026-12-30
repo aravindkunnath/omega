@@ -91,6 +91,9 @@ func (a *App) startProvider(ctx context.Context, provider string) error {
 	if a.host().ProviderPlugin(provider) != nil || !a.optional[provider] {
 		return nil
 	}
+	if err := a.idle(); err != nil {
+		return err
+	}
 	if err := a.host().Enable(ctx, provider); err != nil {
 		return err
 	}

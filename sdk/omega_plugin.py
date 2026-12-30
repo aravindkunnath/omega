@@ -30,6 +30,7 @@ subagent with the user's tools. Both count against the budget.
 
     p.run()
 """
+import base64
 import inspect
 import itertools
 import json
@@ -38,6 +39,19 @@ import signal
 import sys
 import threading
 import traceback
+
+
+class Blocks(list):
+    """A tool result of content blocks, such as text() and file()."""
+
+    def text(self, text):
+        self.append({"type": "text", "text": text})
+        return self
+
+    def file(self, data, pdf=False):
+        """An image (PNG, JPEG, GIF, WebP) or a PDF, as bytes."""
+        self.append({"type": "document" if pdf else "image", "data": base64.b64encode(data).decode()})
+        return self
 
 
 class ToolError(Exception):
@@ -56,9 +70,20 @@ class Call:
         """One reply from the model omega is using, with no tools."""
         return self._ask("model/complete", {"system": system, "prompt": prompt})["text"]
 
-    def agent(self, prompt):
-        """Run a subagent on the task and return its last reply."""
-        return self._ask("agent/run", {"prompt": prompt})["text"]
+    def agent(self, prompt, system="", tools=None, model="", background=False, worktree=False):
+        """Run a subagent on the task and return its last reply. system adds to
+        its instructions, tools limits what it gets, and model picks another of
+        the same provider. With background, return at once with a task id."""
+        return self._ask("agent/run", {"prompt": prompt, "system": system, "tools": tools or [],
+                                       "model": model, "background": background, "worktree": worktree})["text"]
+
+    def ask(self, question, options=(), multiple=False):
+        """Ask the user, offering options; returns what they chose or typed."""
+        return self._ask("user/ask", {"question": question, "options": list(options), "multiple": multiple})["text"]
+
+    def task_output(self, id, wait=0):
+        """The answer of a background agent, waiting up to wait seconds."""
+        return self._ask("agent/output", {"id": id, "wait": wait})["text"]
 
     def __init__(self):
         self._ask = None
@@ -228,7 +253,7 @@ class Plugin:
                 out = self._tools[name](args, call)
             except (ToolError, OSError, UnicodeError) as e:
                 return {"content": str(e) or type(e).__name__, "isError": True}
-            return {"content": out if isinstance(out, str) else json.dumps(out, indent=2), "isError": False}
+            return {"content": out if isinstance(out, (str, Blocks)) else json.dumps(out, indent=2), "isError": False}
         if method == "command":
             name, args = params["name"], params.get("args") or ""
             if name not in self._commands:

@@ -28,6 +28,7 @@ type Block struct {
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   string          `json:"content,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
+	Files     []Block         `json:"files,omitempty"` // of a tool result, see media.go
 
 	// Block types we do not model (such as thinking) must go back to the API
 	// byte for byte, so keep them as received.
@@ -204,7 +205,7 @@ func (a *anthropic) Complete(ctx context.Context, r Request) (*Response, error) 
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": t.InputSchema})
 	}
 	body := map[string]any{
-		"model": a.model, "max_tokens": 16000, "messages": cachedHistory(r.Messages), "tools": tools,
+		"model": a.model, "max_tokens": 16000, "messages": cachedHistory(withFiles(r.Messages)), "tools": tools,
 	}
 	if r.System != "" { // caches the tools and system prompt between calls
 		body["system"] = []map[string]any{{"type": "text", "text": r.System, "cache_control": map[string]string{"type": "ephemeral"}}}
@@ -256,7 +257,11 @@ func cachedHistory(msgs []Message) []Message {
 	out := slices.Clone(msgs)
 	for i, marked := len(out)-1, 0; i >= 0 && marked < 2; i-- {
 		n := len(out[i].Content) - 1
-		if out[i].Role != "user" || n < 0 || out[i].Content[n].raw != nil {
+		if out[i].Role != "user" || n < 0 {
+			continue
+		}
+		// Other blocks kept as received are not to be touched.
+		if last := out[i].Content[n]; last.raw != nil && last.Type != "tool_result" && !isMedia(last) {
 			continue
 		}
 		b, err := json.Marshal(out[i].Content[n])
@@ -291,6 +296,7 @@ func (o *openai) Complete(ctx context.Context, r Request) (*Response, error) {
 	for _, m := range r.Messages {
 		var text []string
 		var calls []oaCall
+		var files, results []map[string]any // attached, and from tool results
 		for _, b := range m.Content {
 			switch b.Type {
 			case "text":
@@ -301,14 +307,30 @@ func (o *openai) Complete(ctx context.Context, r Request) (*Response, error) {
 				calls = append(calls, c)
 			case "tool_result":
 				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": b.ToolUseID, "content": b.Content})
+				for _, f := range b.Files {
+					results = append(results, openaiPart(f))
+				}
+			case "image", "document":
+				files = append(files, openaiPart(b))
 			}
 		}
-		if len(text) == 0 && len(calls) == 0 {
+		// A tool message holds only text, so its files follow as yours.
+		if len(results) > 0 {
+			files = append(append(results, map[string]any{"type": "text", "text": "(Files returned by the tool calls above.)"}), files...)
+		}
+		if len(text) == 0 && len(calls) == 0 && len(files) == 0 {
 			continue
 		}
 		msg := map[string]any{"role": m.Role, "content": strings.Join(text, "\n")}
 		if len(calls) > 0 {
 			msg["tool_calls"] = calls
+		}
+		if len(files) > 0 {
+			parts := files
+			if len(text) > 0 {
+				parts = append([]map[string]any{{"type": "text", "text": strings.Join(text, "\n")}}, files...)
+			}
+			msg["content"] = parts
 		}
 		msgs = append(msgs, msg)
 	}
@@ -414,12 +436,18 @@ func (*manual) Model() string { return "you" }
 func (m *manual) Complete(_ context.Context, r Request) (*Response, error) {
 	last := r.Messages[len(r.Messages)-1].Content
 	b := last[len(last)-1]
+	if b.Type != "tool_result" { // what you typed is first
+		b = last[0]
+	}
 	say := func(s string) (*Response, error) {
 		return &Response{Content: []Block{{Type: "text", Text: s}}, Stop: "end_turn"}, nil
 	}
 	if b.Type == "tool_result" {
 		if b.IsError {
 			return say("[error] " + b.Content)
+		}
+		if len(b.Files) > 0 {
+			return say(fmt.Sprintf("%s\n[with %d file(s)]", b.Content, len(b.Files)))
 		}
 		return say(b.Content)
 	}

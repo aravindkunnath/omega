@@ -108,6 +108,11 @@ The status line shows the provider, model, effort, total input and output tokens
 |---|---|
 | `/model [provider] [name]` | Pick a model, from any provider |
 | `/effort [level]` | Set reasoning effort |
+| `/plan [on\|off]` | Turn plan mode on or off (see Plan mode) |
+| `/tasks [stop [id]]` | List or stop background subagents |
+| `/jobs` | List background commands (from `system`) |
+| `/todos` | Show the model's task list (from `interact`) |
+| `/paste` | Attach the image on the clipboard (also Ctrl-V) |
 | `/tools [on\|off name]` | Turn tools on or off |
 | `/plugins [on\|off name]` | Turn plugins on or off, remembered per project for the standard ones |
 | `/prompt [name]` | Pick the system prompt (from the `prompt` plugin) |
@@ -129,6 +134,7 @@ Use `-plain` for a line-by-line interface; it is also used when input or output 
 | `-plugins <folder>` | Plugin folder (also `OMEGA_PLUGINS`); default is `~/.omega/plugins` |
 | `-max-steps <n>` | Model calls allowed per prompt (default 50) |
 | `-budget <dollars>` | Stop a prompt past this cost (see Cost and budget) |
+| `-plan` | Start in plan mode |
 | `--unsafe` | Run without the sandbox (see Sandbox) |
 
 Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG with JSON output enabled.
@@ -153,12 +159,13 @@ Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG 
 | `tui.go` | Full-screen terminal interface |
 | `plugins/prompt` | The system prompt: one file per choice in `prompts/` |
 | `plugins/anthropic`, `openai`, `openrouter`, `manual` | Model providers |
-| `plugins/system` | Commands and files |
+| `plugins/system` | Commands, files and search |
 | `plugins/web` | Search and page reading |
 | `plugins/skills` | Loads skills, such as the guides in `library/`: research, UI design, the sandbox |
 | `plugins/instructions` | Adds the folder's `AGENTS.md` to the system prompt |
 | `plugins/compact` | Summarizes older turns when the context fills up |
 | `plugins/subagent` | The `task` tool: hand work to a fresh conversation |
+| `plugins/interact` | Task list, and questions to you |
 | `plugins/permissions` | Allow, ask or block: edit `rules.json` |
 | `plugins/telemetry` | OpenTelemetry traces |
 | `sdk/` | Python helper for writing plugins |
@@ -185,6 +192,22 @@ These paths are under `~/.omega`. The `plugins/` folder in the source is what ge
 
   This is the Streamable HTTP transport. Servers that need a browser login (OAuth), and the older SSE-only transport, are not supported.
 
+## Plan mode
+
+`/plan` (or `-plan`) has the model look and plan, and change nothing. omega enforces it: only tools marked read-only run, such as `read_file`, `search_files`, the web tools and subagents, which are in plan mode too. `run_command` does not run. MCP tools run if their server marks them read-only, which omega takes its word for. When the model has a plan it shows it to you; approve it and plan mode ends and the work starts, or decline and say what to change.
+
+## Images and PDFs
+
+Name a file with `@` to attach it: `what is wrong here? @screenshot.png`, or `@"a name with spaces.pdf"`. PNG, JPEG, GIF, WebP (up to 3.75 MB each) and PDF are sent, 20 MB together at most. The model can also look at them itself with `read_file`, and MCP tools can return them. The model in use must accept them. In the full screen interface, Ctrl-V or `/paste` saves the image on the clipboard to `~/.omega/pasted/` and names it in your prompt; if your terminal keeps Ctrl-V for itself, use `/paste`. It needs `wl-paste` (Wayland) or `xclip` (X11) on Linux, and uses what macOS and Windows have, WSL included. With no image there, Ctrl-V pastes text.
+
+## Background work
+
+With `system` on, the model can start a command in the background, such as a server or a long build, read its output later and stop it. It hears that one has ended with its next tool result. Background commands stop when omega exits, or when plugins restart (`/reload`).
+
+## Task lists and questions
+
+With `/plugins on interact`, the model keeps a task list for longer work, shown as it changes (`/todos` shows it again), and can ask you to choose between options. Pick with the arrows, tick several with Space where allowed, or type your own answer; Esc declines. In plain mode, type the numbers. With `-p` or piped input there is nobody to ask, and subagents cannot ask.
+
 ## Long sessions, project instructions and subagents
 
 Each is a standard plugin, off until you turn it on:
@@ -197,7 +220,23 @@ Each is a standard plugin, off until you turn it on:
 
 `compact` acts at 80% of the model's context window, or at 100,000 tokens if the provider does not give it; set `OMEGA_COMPACT_AT` (in tokens) to choose. The session file keeps everything. Summaries are kept in `~/.omega/compact/`, and cost a model call each. Reasoning from before a summary is not sent again.
 
-`subagent` adds the `task` tool. A subagent has the same model, tools and permissions, asks you for approval as usual, and returns only its last reply. It cannot start another. Its conversation is saved under the project's sessions, in `tasks/`.
+`subagent` adds the `task` tool. A subagent has the same permissions, asks you for approval as usual, and returns only its last reply. It cannot start another. Its conversation is saved under the project's sessions, in `tasks/`.
+
+**Agent types** are markdown files in `~/.omega/agents/` or a project's `.omega/agents/`, loaded like skills. `explore`, which only reads, comes built in.
+
+    ---
+    name: reviewer
+    description: Reviews a change for bugs
+    tools: read_file, search_files
+    model: a-smaller-model
+    ---
+    Report only real bugs, with file and line.
+
+`tools` limits what it gets, and `model` picks another model of the same provider; both are optional.
+
+**In a worktree**, a subagent (asked to, or with `isolation: worktree` in its type) changes a fresh checkout of the last commit, with plugins of its own confined to it, so your uncommitted changes are not there and it cannot disturb them. It needs a git repository. What it changed comes back as a patch in `~/.omega/worktrees/`, which `git apply` puts into your files; the worktree is removed. Ignored files are not in the patch, and patches are kept until you delete them. With `--unsafe`, nothing keeps it from writing outside its worktree.
+
+**In the background**, a subagent carries on while you and the main agent do other things, for as long as omega runs. It never asks you anything: it runs what you have already permitted, by an `allow` rule or by answering "always" this session, and whatever would still ask is declined. To let it write files unasked, answer "always" to a `write_file` approval, or in `rules.json` take `write_file|edit_file` out of `ask` and add it to `allow` (`ask` is checked first, and this applies to the main agent too). See them with `/tasks`; the model reads an answer with `task_output`, and is told of finished ones with your next prompt. Its cost counts against the budget of the prompt running at the time. While any runs, plugins and tools cannot be turned on or off, and `/new` and `/resume` stop them.
 
 When the model asks for several tools at once, those that only read (reading files, the web, skills, subagents, and MCP tools marked read-only) run at the same time. The rest run one at a time, in order, across subagents too.
 

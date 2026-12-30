@@ -11,10 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,6 +48,22 @@ type Agent struct {
 	turnUSD            float64
 	uncounted          bool       // said this turn that the budget cannot count a call
 	askMu, exclusiveMu sync.Mutex // one approval, and one changing tool, at a time
+
+	plan        atomic.Bool // plan mode, see plan.go
+	offerPlan   bool        // this turn started in it, so exit_plan_mode is offered
+	wasPlanning bool        // the model was last told it is on
+
+	// Set in some subagents.
+	allowed      map[string]bool // the only tools it gets, if set
+	unattended   bool            // in the background, where nobody can be asked
+	fixedPrompts bool            // System already holds the plugins' prompts
+
+	// Question puts a question to you; false means it got no answer. May be nil.
+	Question func(Question) (string, bool)
+	always   sync.Map // tools you allowed for the session
+
+	tasksMu sync.Mutex
+	tasks   []*bgTask // in the background, see agents.go
 }
 
 type agentKey struct{}     // the agent a plugin call is made for
@@ -77,7 +93,31 @@ func (a *Agent) Run(ctx context.Context, input string) (err error) {
 		a.mu.Unlock()
 	}
 	ctx = context.WithValue(ctx, agentKey{}, a)
-	if err := a.Session.Append(Message{"user", []Block{{Type: "text", Text: input}}}); err != nil {
+	content := []Block{{Type: "text", Text: input}}
+	// Only what you typed attaches files or hears of tasks, not a subagent's
+	// prompt, which a model wrote.
+	if a.parent == nil {
+		files, names, err := attachments(input)
+		if err != nil {
+			return err
+		}
+		if len(files) > 0 {
+			a.Status("attached " + strings.Join(names, ", "))
+			content = append(content, files...)
+		}
+		planning := a.Planning()
+		switch {
+		case planning:
+			content = append(content, Block{Type: "text", Text: planOn})
+		case a.wasPlanning:
+			content = append(content, Block{Type: "text", Text: planOff})
+		}
+		a.offerPlan, a.wasPlanning = planning, planning
+		if done := a.finished(); done != "" {
+			content = append(content, Block{Type: "text", Text: done})
+		}
+	}
+	if err := a.Session.Append(Message{"user", content}); err != nil {
 		return err
 	}
 	for step := 0; step < a.MaxSteps; step++ {
@@ -120,10 +160,18 @@ func (a *Agent) Run(ctx context.Context, input string) (err error) {
 }
 
 // tools are what the model is offered. A subagent cannot start more agents.
+// Plan mode refuses calls rather than changing this list, which would break the
+// prompt cache and drop earlier reasoning.
 func (a *Agent) tools() []Tool {
 	tools := a.Host.ActiveTools()
 	if a.parent != nil {
 		tools = slices.DeleteFunc(tools, func(t Tool) bool { return t.Spawns })
+	}
+	if a.allowed != nil {
+		tools = slices.DeleteFunc(tools, func(t Tool) bool { return !a.allowed[t.Name] })
+	}
+	if a.offerPlan {
+		tools = append(tools, exitPlanTool)
 	}
 	return tools
 }
@@ -189,7 +237,7 @@ func (a *Agent) think(ctx context.Context, trace, parent string) (resp *Response
 		Tokens int `json:"context_tokens"`
 	}
 	v := view{System: a.System, Messages: a.Session.Messages, Tokens: a.lastTokens}
-	if p := a.Host.Prompts(); p != "" {
+	if p := a.Host.Prompts(); p != "" && !a.fixedPrompts {
 		v.System += "\n\n" + p
 	}
 	if a.Window != nil {
@@ -267,40 +315,12 @@ func textOf(blocks []Block) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// subagent answers a plugin's "agent/run": the same model, tools and guards on
-// a conversation of its own, of which only the last reply comes back.
-func (a *Agent) subagent(ctx context.Context, prompt string) (string, error) {
-	if a.parent != nil {
-		return "", errors.New("a subagent cannot start another")
-	}
-	name := strings.TrimSuffix(filepath.Base(a.Session.Path), ".jsonl") + "-" + randHex(3) + ".jsonl"
-	dir := filepath.Join(filepath.Dir(a.Session.Path), "tasks") // /resume does not list these
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	s, err := OpenSession(filepath.Join(dir, name))
-	if err != nil {
-		return "", err
-	}
-	defer s.f.Close()
-	child := &Agent{parent: a, Provider: a.Provider, Host: a.Host, System: a.System, MaxSteps: a.MaxSteps,
-		Session: s, Window: a.Window, Say: func(string) {},
-		Status: func(text string) { a.Status("task " + name[len(name)-12:len(name)-6] + ": " + text) },
-		Ask:    a.Ask}
-	err = child.Run(ctx, prompt)
-	var reply string
-	if n := len(s.Messages); n > 0 && s.Messages[n-1].Role == "assistant" {
-		reply = textOf(s.Messages[n-1].Content)
-	}
-	return reply, err
-}
-
 // runTools runs the calls of one reply. Neighbors that only read run at the
 // same time; anything else runs by itself, in the order asked.
 func (a *Agent) runTools(ctx context.Context, trace, parent string, calls []Block) []Block {
 	results := make([]Block, len(calls))
 	done := func(i int, r ToolResult) {
-		results[i] = Block{Type: "tool_result", ToolUseID: calls[i].ID, Content: r.Content, IsError: r.IsError}
+		results[i] = Block{Type: "tool_result", ToolUseID: calls[i].ID, Content: r.Content, IsError: r.IsError, Files: r.Files}
 	}
 	for i := 0; i < len(calls); {
 		end := i + 1
@@ -354,14 +374,28 @@ type toolRun struct {
 func (a *Agent) before(ctx context.Context, b Block) (t *toolRun) {
 	t = &toolRun{name: b.Name, input: b.Input, start: time.Now(), outcome: "ran"}
 	stop := func(outcome, content string) *toolRun {
-		t.outcome, t.result = outcome, &ToolResult{content, true}
+		t.outcome, t.result = outcome, &ToolResult{Content: content, IsError: true}
 		return t
 	}
 	if ctx.Err() != nil {
 		return stop("cancelled", "cancelled by the user")
 	}
 	if a.parent != nil && a.Host.byName[b.Name].Spawns {
-		return stop("blocked", "a subagent cannot start another")
+		return stop("blocked", "a subagent does not have "+b.Name)
+	}
+	if b.Name == exitPlan && a.offerPlan {
+		r := a.leavePlan(ctx, b.Input)
+		t.outcome, t.result = "ran", &r
+		if r.IsError {
+			t.outcome = "denied"
+		}
+		return t
+	}
+	if a.allowed != nil && !a.allowed[b.Name] {
+		return stop("blocked", "this agent does not have "+b.Name)
+	}
+	if a.Planning() && !a.Host.parallel(b.Name) {
+		return stop("blocked", "blocked: plan mode is on. Call "+exitPlan+" with your plan to ask to start.")
 	}
 	payload, err := json.Marshal(toolPayload{Tool: b.Name, Input: b.Input})
 	if err != nil {
@@ -378,8 +412,14 @@ func (a *Agent) before(ctx context.Context, b Block) (t *toolRun) {
 		a.Status(fmt.Sprintf("blocked %s: %s", b.Name, hr.Reason))
 		return stop("blocked", "blocked: "+hr.Reason)
 	}
-	if hr.Action == "ask" && !a.approve(ctx, b.Name, hr.Reason, call.Input) {
-		return stop("denied", "the user declined this call")
+	if hr.Action == "ask" && !a.granted(b.Name) {
+		if a.unattended {
+			a.Status("declined " + b.Name + ": it needs approval")
+			return stop("denied", "declined: this needs the user's approval, which a background task cannot ask for")
+		}
+		if !a.approve(ctx, b.Name, hr.Reason, call.Input) {
+			return stop("denied", "the user declined this call")
+		}
 	}
 	a.Status(fmt.Sprintf("%s %s", b.Name, clip(string(call.Input), 160)))
 	return t
@@ -389,7 +429,20 @@ func (a *Agent) approve(ctx context.Context, tool, reason string, input json.Raw
 	r := a.root()
 	r.askMu.Lock()
 	defer r.askMu.Unlock()
-	return ctx.Err() == nil && a.Ask(tool, reason, input)
+	// It may have been allowed for the session while this one waited.
+	return ctx.Err() == nil && (a.granted(tool) || a.Ask(tool, reason, input))
+}
+
+// Allow lets a tool run for the rest of the session without asking.
+func (a *Agent) Allow(tool string) {
+	if tool != exitPlan { // each plan is its own question
+		a.root().always.Store(tool, true)
+	}
+}
+
+func (a *Agent) granted(tool string) bool {
+	_, ok := a.root().always.Load(tool)
+	return ok
 }
 
 // invoke runs the tool, unless it was stopped before.
@@ -406,7 +459,7 @@ func (a *Agent) invoke(ctx context.Context, t *toolRun) {
 	}
 	t.start = time.Now() // do not count the wait for approval
 	if ctx.Err() != nil {
-		t.outcome, t.result = "cancelled", &ToolResult{"cancelled by the user", true}
+		t.outcome, t.result = "cancelled", &ToolResult{Content: "cancelled by the user", IsError: true}
 		return
 	}
 	res := a.Host.CallTool(ctx, t.name, t.input)
@@ -422,7 +475,7 @@ func (a *Agent) after(ctx context.Context, trace, parent string, t *toolRun) (r 
 		a.span("tool_end", trace, randHex(8), parent, t.start, err, map[string]any{"tool": t.name, "outcome": t.outcome})
 	}()
 	r = *t.result
-	if t.outcome != "ran" {
+	if t.outcome != "ran" || t.name == exitPlan && a.offerPlan {
 		return r
 	}
 	payload, _ := json.Marshal(toolPayload{t.name, t.input, &r})
@@ -430,7 +483,7 @@ func (a *Agent) after(ctx context.Context, trace, parent string, t *toolRun) (r 
 	a.show(hr.Message)
 	if hr.Action == "block" {
 		t.outcome = "blocked"
-		return ToolResult{"result withheld: " + hr.Reason, true}
+		return ToolResult{Content: "result withheld: " + hr.Reason, IsError: true}
 	}
 	var after toolPayload
 	if json.Unmarshal(payload, &after) == nil && after.Result != nil {
@@ -473,7 +526,7 @@ func OpenSession(path string) (*Session, error) {
 	}
 	s := &Session{Path: path, f: f}
 	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 64<<20)
+	sc.Buffer(nil, 256<<20) // a line may hold several attached files
 	for sc.Scan() {
 		var m Message
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {

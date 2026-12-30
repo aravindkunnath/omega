@@ -62,6 +62,7 @@ type Sandbox struct {
 	devTools string
 	bwrap    string // the bubblewrap program, on Linux
 	wsl      bool
+	also     []string // further folders every plugin with the project may read
 }
 
 // box confines the plugins started from here on. It is nil with --unsafe, and
@@ -195,7 +196,7 @@ func (s *Sandbox) Command(args []string, g Grants, dir, sdk, state, temp string,
 	}
 	reads = append(reads, extra...)
 	if g.project() != "none" {
-		reads = append(reads, s.project)
+		reads = append(append(reads, s.project), s.also...)
 	}
 	if s.bwrap != "" {
 		writes := kept

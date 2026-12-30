@@ -38,6 +38,9 @@ type Manifest struct {
 
 	pin string // hash the folder must still have, for a project plugin
 	sdk string // folder of the Python helper
+
+	box     *Sandbox // in place of the run's own, for a worktree
+	workdir string   // where it runs, if not here
 }
 
 type Tool struct {
@@ -142,6 +145,10 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 	if err != nil {
 		return nil, err
 	}
+	box := box // a worktree has its own
+	if m.box != nil {
+		box = m.box
+	}
 	if box != nil { // only where a path leads is there in a Linux sandbox
 		dir, stateDir, self = realPath(dir), realPath(stateDir), realPath(self)
 		if m.sdk != "" {
@@ -179,6 +186,7 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 		}
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Dir = m.workdir
 	if box != nil {
 		cmd.Dir = box.project
 		if m.Sandbox.project() == "none" {
@@ -383,7 +391,7 @@ func (p *Plugin) dispatch(m rpcMsg) {
 		}
 		reply := rpcMsg{JSONRPC: "2.0", ID: m.ID}
 		// An MCP server, which may be anyone's, gets no use of your model.
-		if p.Protocol != "mcp" && (m.Method == "model/complete" || m.Method == "agent/run") {
+		if p.Protocol != "mcp" && (m.Method == "model/complete" || m.Method == "agent/run" || m.Method == "agent/output" || m.Method == "user/ask") {
 			go p.serve(m) // it takes a while, and reading must go on
 			return
 		}
@@ -409,13 +417,16 @@ func (p *Plugin) dispatch(m rpcMsg) {
 }
 
 // serve answers a plugin that asks to use the model while omega waits for it:
-// "model/complete" {system, prompt} or "agent/run" {prompt}, with the id of
-// omega's request in requestId. Both answer {"text": ...}.
+// "model/complete" {system, prompt}, "agent/run" (see agentSpec) or
+// "agent/output" {id, wait} or "user/ask" (see Question), with the id of omega's
+// request in requestId. All answer {"text": ...}.
 func (p *Plugin) serve(m rpcMsg) {
 	var in struct {
 		RequestID json.RawMessage `json:"requestId"`
-		System    string          `json:"system"`
-		Prompt    string          `json:"prompt"`
+		ID        string          `json:"id"`
+		Wait      int             `json:"wait"`
+		agentSpec
+		Question
 	}
 	text, err := "", json.Unmarshal(m.Params, &in)
 	if err == nil {
@@ -430,7 +441,11 @@ func (p *Plugin) serve(m rpcMsg) {
 		case a == nil:
 			err = errors.New("the model can only be used while serving a hook or tool call of a turn")
 		case m.Method == "agent/run":
-			text, err = a.subagent(ctx, in.Prompt)
+			text, err = a.subagent(ctx, in.agentSpec)
+		case m.Method == "user/ask":
+			text, err = a.ask(ctx, in.Question)
+		case m.Method == "agent/output":
+			text, err = a.taskOutput(ctx, in.ID, in.Wait)
 		default:
 			text, err = a.summarize(ctx, in.System, in.Prompt)
 		}
