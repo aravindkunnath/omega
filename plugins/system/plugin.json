@@ -2,5 +2,6 @@
   "name": "system",
   "command": ["python3", "${PLUGIN_DIR}/main.py"],
   "priority": 50,
-  "timeout_ms": 660000
+  "timeout_ms": 660000,
+  "sandbox": {"project": "write", "read": ["~/.omega/skills"]}
 }

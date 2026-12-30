@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ type Manifest struct {
 	TimeoutMS  int      `json:"timeout_ms"`  // per request, default 120000
 	Env        []string `json:"env"`         // variable names it may see
 	Disabled   bool     `json:"disabled"`
+	Sandbox    Grants   `json:"sandbox"` // what it may do beyond the defaults
 
 	// For an MCP server over HTTP, in place of command. Header values may use
 	// ${NAME} for a variable listed in env.
@@ -77,6 +79,7 @@ type Plugin struct {
 	streams  map[string]func(kind, text string) // request id -> delta receiver
 
 	cmd  *exec.Cmd
+	temp string // its own temporary folder, when sandboxed
 	out  chan []byte
 	quit chan struct{}
 	dead chan struct{}
@@ -143,7 +146,35 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 	for i, a := range m.Command {
 		args[i] = strings.NewReplacer("${PLUGIN_DIR}", dir, "${OMEGA}", self).Replace(a)
 	}
+	temp := ""
+	started := false
+	if box != nil {
+		if temp, err = os.MkdirTemp("", "omega-box-"); err != nil {
+			return nil, err
+		}
+		temp = realPath(temp)
+		defer func() {
+			if !started {
+				os.RemoveAll(temp)
+			}
+		}()
+		var reads []string
+		if v := os.Getenv("OMEGA_SYSTEM_FILE"); v != "" && slices.Contains(m.Env, "OMEGA_SYSTEM_FILE") {
+			reads = append(reads, v)
+		}
+		args[0] = box.program(args[0])
+		if args, err = box.Command(args, m.Sandbox, dir, m.sdk, stateDir, temp, reads); err != nil {
+			return nil, err
+		}
+		// State it may write must exist, as it cannot make ~/.omega itself.
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	cmd := exec.Command(args[0], args[1:]...)
+	if box != nil && m.Sandbox.project() == "none" {
+		cmd.Dir = temp // it cannot read the folder omega is in
+	}
 	// No bytecode: it would change a trusted plugin's folder.
 	cmd.Env = []string{"PLUGIN_DIR=" + dir, "OMEGA_STATE=" + stateDir,
 		"PYTHONPATH=" + m.sdk, "PYTHONDONTWRITEBYTECODE=1"}
@@ -153,6 +184,10 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 		}
 	}
 	cmd.Env = append(cmd.Env, bridgeEnv...)
+	if temp != "" { // the last value of a name wins
+		cmd.Env = append(cmd.Env, sandboxEnv(temp)...)
+		cmd.Env = append(cmd.Env, "PATH="+box.path())
+	}
 	detach(cmd)
 
 	logDir := filepath.Join(stateDir, "logs")
@@ -181,9 +216,10 @@ func StartPlugin(ctx context.Context, dir string, m Manifest, stateDir string) (
 		stdout.Close()
 		return nil, err
 	}
-	p := &Plugin{Manifest: m, Dir: dir, cmd: cmd, out: make(chan []byte, 1024),
+	p := &Plugin{Manifest: m, Dir: dir, cmd: cmd, temp: temp, out: make(chan []byte, 1024),
 		quit: make(chan struct{}), dead: make(chan struct{}),
 		pending: map[string]chan rpcMsg{}, serving: map[string]context.Context{}, streams: map[string]func(string, string){}, Hooks: map[string]bool{}, Events: map[string]bool{}}
+	started = true // from here Stop cleans up
 	go p.writeLoop(stdin)
 	go p.readLoop(stdout)
 
@@ -510,6 +546,9 @@ func (p *Plugin) Stop() {
 		case <-p.dead:
 		case <-time.After(5 * time.Second):
 			p.cmd.Process.Kill()
+		}
+		if p.temp != "" {
+			os.RemoveAll(p.temp)
 		}
 	})
 }

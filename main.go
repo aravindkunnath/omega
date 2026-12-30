@@ -75,6 +75,7 @@ func run() error {
 	resume := flag.String("resume", "", "session file to continue")
 	system := flag.String("system", set.System, "file to use as the system prompt")
 	maxSteps := flag.Int("max-steps", cmp.Or(set.MaxSteps, 50), "model calls allowed per prompt")
+	unsafe := flag.Bool("unsafe", false, "run plugins without the sandbox, with your full user rights")
 	plain := flag.Bool("plain", set.Plain, "line-by-line interface instead of the full screen one")
 	budgetDefault := set.Budget
 	if v := os.Getenv("OMEGA_BUDGET"); v != "" {
@@ -157,6 +158,15 @@ func run() error {
 			notice = optInNotice
 		}
 	}
+	// Only a flag turns the sandbox off: no file a project holds can.
+	if os.Geteuid() == 0 {
+		return errors.New("omega does not run as root")
+	}
+	if *unsafe {
+		notice = strings.TrimSpace(unsafeNotice + "\n" + notice)
+	} else if box, err = newSandbox(home, cwd, *plugins); err != nil {
+		return err
+	}
 	host, err := loadPlugins(context.Background(), *plugins, state, overrides, warn, added...)
 	if err != nil {
 		return err
@@ -234,6 +244,8 @@ func run() error {
 		}
 	}
 }
+
+const unsafeNotice = "UNSAFE: no sandbox. Plugins and the commands they run have your full user rights."
 
 func isTerminal(f *os.File) bool { return term.IsTerminal(f.Fd()) }
 

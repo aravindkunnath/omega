@@ -162,7 +162,10 @@ func reviewPlugins(root pluginRoot, in *bufio.Reader, out io.Writer) error {
 		if len(m.Env) > 0 {
 			fmt.Fprintf(out, "  reads these variables: %q\n", m.Env)
 		}
-		fmt.Fprint(out, "  It will run with your full user rights. Trust it? [y/N] ")
+		if m.URL == "" {
+			fmt.Fprintf(out, "  in the sandbox: %s\n", m.Sandbox)
+		}
+		fmt.Fprint(out, "  Trust it, with the access above? [y/N] ")
 		line, _ := in.ReadString('\n')
 		if answer := strings.ToLower(strings.TrimSpace(line)); answer != "y" && answer != "yes" {
 			continue

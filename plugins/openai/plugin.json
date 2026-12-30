@@ -2,5 +2,6 @@
   "name": "openai",
   "command": ["${OMEGA}", "provider", "openai"],
   "timeout_ms": 3600000,
-  "env": ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
+  "env": ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+  "sandbox": {"network": true}
 }

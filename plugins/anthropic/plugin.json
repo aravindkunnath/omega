@@ -2,5 +2,6 @@
   "name": "anthropic",
   "command": ["${OMEGA}", "provider", "anthropic"],
   "timeout_ms": 3600000,
-  "env": ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
+  "env": ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+  "sandbox": {"network": true}
 }

@@ -15,6 +15,18 @@ A plugin is a folder with a `plugin.json` and a program. omega starts the progra
 | `timeout_ms` | Per request. Default 120000 |
 | `env` | Names of environment variables to pass in |
 | `disabled` | Skip this plugin |
+| `sandbox` | What it needs beyond the defaults, below |
+
+## Sandbox
+
+A plugin starts with read access to the project, no network, and a temporary folder in `TMPDIR` (see README.md). `sandbox` asks for more:
+
+| Field | Meaning |
+|---|---|
+| `network` | `true` for network access |
+| `project` | `"none"`, `"read"` or `"write"`. Default `"read"`, or `"none"` with network |
+| `state` | Files and folders under `~/.omega` it may write, such as `["compact"]` |
+| `read` | Other files and folders it may read. `~/` is your home folder |
 
 A plugin can live in `~/.omega/plugins/` or a project's `.omega/plugins/` (see README.md). omega sets `PYTHONPATH` to the Python helper's folder.
 

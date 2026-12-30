@@ -113,6 +113,9 @@ func readManifest(b []byte) (m Manifest, about string, err error) {
 	if len(m.Env) > 0 {
 		about += fmt.Sprintf("  reads these variables: %q\n", m.Env)
 	}
+	if m.URL == "" {
+		about += fmt.Sprintf("  in the sandbox: %s\n", m.Sandbox)
+	}
 	if m.FailClosed {
 		about += "  is a guard: if it fails, tool calls are blocked\n"
 	}
@@ -170,7 +173,7 @@ func addPlugin(dir, source string, out io.Writer, confirm func(string) bool) err
 		return fmt.Errorf("a plugin or folder named %q is already there (omega plugin update %s?)", name, name)
 	}
 	fmt.Fprintf(out, "plugin %q\n%sIts code is in %s if you want to read it first.\n", name, about, clone)
-	if !confirm("It will run with your full user rights. Install it?") {
+	if !confirm("Install it, with the access above?") {
 		return errors.New("not installed")
 	}
 	if err := os.Rename(clone, target); err != nil {

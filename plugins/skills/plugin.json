@@ -1,5 +1,6 @@
 {
   "name": "skills",
   "command": ["python3", "${PLUGIN_DIR}/main.py"],
-  "priority": 50
+  "priority": 50,
+  "sandbox": {"read": ["~/.omega/skills"]}
 }

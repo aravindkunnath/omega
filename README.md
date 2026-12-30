@@ -129,6 +129,7 @@ Use `-plain` for a line-by-line interface; it is also used when input or output 
 | `-plugins <folder>` | Plugin folder (also `OMEGA_PLUGINS`); default is `~/.omega/plugins` |
 | `-max-steps <n>` | Model calls allowed per prompt (default 50) |
 | `-budget <dollars>` | Stop a prompt past this cost (see Cost and budget) |
+| `--unsafe` | Run without the sandbox (see Sandbox) |
 
 Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG with JSON output enabled.
 
@@ -142,6 +143,7 @@ Web search needs `BRAVE_API_KEY`, or `SEARXNG_URL` pointing to your own SearXNG 
 | `serve.go`, `provider.go` | The built-in provider plugins and the model APIs |
 | `mcphttp.go` | The bridge to MCP servers over HTTP |
 | `plugincmd.go` | `omega plugin add`, `update` and `list` |
+| `sandbox.go` | What each plugin may touch |
 | `app.go`, `commands.go` | Slash commands, switching model, turning things on and off |
 | `thinking.go` | Leaves out reasoning the API would now reject |
 | `stream.go` | Reads streamed replies |
@@ -260,11 +262,33 @@ Keep `.omega/settings.local.json` out of version control.
 
 Traces always go to `~/.omega/traces.jsonl`. Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and `OTEL_EXPORTER_OTLP_HEADERS` if it needs a login) to send them to any OTLP/HTTP collector that accepts JSON. They hold names, timings and token counts, not content. The session files in `~/.omega/sessions` do hold full content.
 
+## Sandbox
+
+On macOS every plugin, and every command it starts, runs in the system sandbox (`sandbox-exec`). What is not listed is refused, and there is no way to retry outside it.
+
+| Plugin | Project folder | Network |
+|---|---|---|
+| `system` | read and write | no |
+| `web`, `telemetry`, model providers, MCP servers by URL | none | yes |
+| anything else, including a new one | read only | no |
+
+All of them can also read the system, your toolchains (including what is on your `PATH`), the plugin folders, `~/.gitconfig` and `~/go/pkg/mod`. The rest of your home folder, the keychain, `sudo`, other apps and processes outside the sandbox are out of reach. Each gets a temporary folder of its own, where caches go, so they start empty in each run.
+
+Inside the project, `.git/config`, `.git/hooks`, `.omega/` and `.claude/` cannot be changed: they could run something later, outside the sandbox. So commands that write git config, such as `git remote add`, fail.
+
+With no network, `npm install`, `go mod download`, `git push` and tests that open a local port fail. Run those yourself.
+
+**`omega --unsafe`** runs without the sandbox, with your full user rights. It is only a flag: no settings file can turn the sandbox off. omega needs it on Linux and Windows, where it has no sandbox, and when started in your home folder or above. It never runs as root, with or without the flag.
+
+A plugin asks for more in its manifest (see PROTOCOL.md), and you are shown what before you add or trust it.
+
+Limits: the agent can still change files you later run yourself, such as a `Makefile`, so read the diff. The model provider sees what the agent reads, and `web_fetch` can carry text out in an address. To run code you do not trust, use a virtual machine.
+
 ## Safety
 
-- Plugins run with your full user rights. Only install, or trust, ones you have read.
+- Without the sandbox (`--unsafe`), plugins run with your full user rights. Only install, or trust, ones you have read.
 - `AGENTS.md` and project skills are text the model is told to follow. Read them in a folder you did not write.
-- `permissions` is a seat belt, not a sandbox: text rules can be worked around. For unattended work, run omega in a container or VM.
+- `permissions` decides what runs without asking. Its text rules can be worked around; the sandbox is what holds.
 - If a `fail_closed` plugin crashes, tool calls are blocked instead of let through.
 - Plugins see only the environment variables their manifest lists.
 

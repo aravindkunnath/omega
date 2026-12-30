@@ -2,5 +2,6 @@
   "name": "telemetry",
   "command": ["python3", "${PLUGIN_DIR}/main.py"],
   "priority": 0,
-  "env": ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_SERVICE_NAME"]
+  "env": ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_SERVICE_NAME"],
+  "sandbox": {"network": true, "state": ["traces.jsonl"]}
 }

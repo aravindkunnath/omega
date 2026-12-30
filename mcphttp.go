@@ -57,6 +57,7 @@ func httpBridge(m Manifest) (Manifest, []string, error) {
 		return m, nil, err
 	}
 	m.Protocol, m.Command, m.Env = "mcp", []string{"${OMEGA}", "mcp-http", m.URL}, nil
+	m.Sandbox = Grants{Network: true} // it only passes messages to the server
 	return m, []string{headersVar + "=" + string(b)}, nil
 }
 
